@@ -1,101 +1,171 @@
-# Hat's ProfileShift 🚀
+# Hat's ProfileShift
 
-**ProfileShift** is a high-performance, open-source Windows user profile migration utility compiled as a portable single-file `.exe`. Designed for IT administrators, MSP technicians, and power users, ProfileShift facilitates backing up, transferring, and restoring Windows user profiles, web browser data, wallpaper, system theme personalizations, taskbar pins, start menu layouts, network drive mappings, printers, default application associations, and environment variables.
+<div align="center">
+  <img src="docs/logo.png" alt="ProfileShift Logo" width="170" />
 
----
+  <h3>Portable, Single-File Windows User Profile, Settings &amp; Encrypted Credential Migration Utility</h3>
 
-## Key Features
-
-- **Standalone Single-File Executable**: Compiles into a single `ProfileShift.exe` binary with zero external runtime or framework installation requirements.
-- **Dual Interface Modes**:
-  - **Modern Dark WPF GUI**: Built with a sleek dark theme (`#2F3136`) and native Windows DWM dark title bars.
-  - **Silent Headless CLI**: Command-line orchestration (`--backup`, `--restore`, `--config`, `--passphrase`, `--silent`) supporting **JSON** and **YAML** configuration files.
-- **Saved Credential Migration**:
-  - **Windows Credential Manager & Vault**: Native Win32 `CredEnumerateW` / `CredWriteW` integration to migrate RDP saved passwords, network drive credentials, Windows VPN logins, and generic app tokens.
-  - **Browser Password Migration**: Multi-profile password export for Chrome, Edge, Brave, Vivaldi, and Opera with dual-mode support (Native automated extraction or zero-AV-risk Browser-Assisted mode).
-  - **Portable AES-256-GCM Encryption**: All exported credentials are encrypted with a user-defined passphrase (PBKDF2-SHA256, 100k iterations) so backups can be restored across different PCs, domain joins, or local accounts.
-- **Smart Split-Process UAC Elevation**: Main process remains in the user session context so Win32 credential APIs operate correctly; system-level tasks (DISM default app associations, Wi-Fi profile exports) are automatically delegated to an elevated helper subprocess. Dynamic UAC 🛡️ shield indicators appear only when admin-requiring options are selected.
-- **Web Browser Data Selector**: Auto-detects Chrome, Edge, Firefox, Opera, Brave, and Vivaldi profiles per user.
-- **Granular Folder & Subdirectory Tree View**: Interactive tree-view modal allowing selective inclusion/exclusion of specific subfolders.
-- **Start Menu & Taskbar Pin Migration**: Preserves Windows 10 `LayoutModification.xml`, Windows 11 `start.bin`, and Taskbar shortcuts.
-- **Default Application Associations (DISM)**: Exports and imports file handler defaults for web browsers, PDFs, and media players.
-- **Pre-Flight Disk Space Checks**: Queries available target drive space before executing file transfers.
-- **Instant Live Shell Refresh**: Applies desktop wallpaper, theme personalizations, file associations (`SHChangeNotify`, `WM_SETTINGCHANGE`), and taskbar pins instantly without forcing a user logoff.
-- **ForensIT-Style Logon Staging**: Staging engine (`C:\System_ProfileShift_Staging`) with a full-screen, top-most logon overlay window that locks input and displays real-time profile restoration progress for first sign-ins.
-- **User Environment Variables (`HKCU\Environment`)**: Restores user environment variables and broadcasts `WM_SETTINGCHANGE` for instant applicability without requiring a system reboot.
-- **Desktop HTML Summary Reports**: Generates a clean, standalone HTML summary report (`ProfileShift_Summary.html`) placed directly on the user's Desktop.
-- **GitHub Auto-Update Notifier**: Checks GitHub API on startup to notify users of new releases.
+  <p>
+    <a href="https://github.com/TylerHats/ProfileShift/releases/latest"><img src="https://img.shields.io/badge/Release-v1.5.0-10B981?style=flat-square&labelColor=11161F&logo=github" alt="Release v1.5.0" /></a>
+    <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-2563EB?style=flat-square&labelColor=11161F&logo=windows" alt="Windows 10 / 11 x64" />
+    <img src="https://img.shields.io/badge/Runtime-.NET%208%20WPF%20Single--File-38BDF8?style=flat-square&labelColor=11161F&logo=dotnet" alt=".NET 8 WPF Single-File" />
+    <img src="https://img.shields.io/badge/Encryption-AES--256--GCM-6366F1?style=flat-square&labelColor=11161F" alt="AES-256-GCM" />
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square&labelColor=11161F" alt="License MIT" /></a>
+  </p>
+</div>
 
 ---
 
-## Project Architecture
+## Overview
 
+**ProfileShift** is a standalone, portable Windows user-profile migration utility built for IT administrators, MSP technicians, and power users. Compiled as a zero-dependency single-file `.exe`, it pairs a dark-theme WPF desktop interface with a fully scriptable silent CLI to back up, verify, transport, and restore user profiles across domain-joined, Entra ID, workgroup, and local Windows 10/11 machines—leaving **zero persistent background footprint** once the migration completes.
+
+---
+
+## 📸 Interface Tour
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/backup-main.png" alt="Backup Tab — Destination, Users &amp; Browsers" width="380" /><br />
+      <sub><strong>Backup (Export)</strong> — Destination detection, user profiles &amp; per-browser checkboxes</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/backup-advanced.png" alt="Backup Tab — Settings, Power Apps &amp; Engine" width="380" /><br />
+      <sub><strong>Backup Options</strong> — Settings, Power Apps, Security Vault, VSS, compression &amp; drivers</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/restore-tab.png" alt="Restore Tab — Source, Mapping &amp; Action" width="380" /><br />
+      <sub><strong>Restore (Import)</strong> — Folder or <code>.zip</code> import, username mapping &amp; staged/active restore</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/folder-picker.png" alt="Subfolder Tree Picker" width="380" /><br />
+      <sub><strong>Subfolder Tree Picker</strong> — Lazy async expansion with tri-state folder exclusions</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/log-viewer.png" alt="Log Viewer Modal" width="420" /><br />
+      <sub><strong>Searchable Log Viewer</strong> — Filterable <code>All</code> / <code>Info</code> / <code>Success</code> / <code>Warning</code> / <code>Error</code> trace &amp; export</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/summary-report.png" alt="Desktop HTML Summary Report" width="420" /><br />
+      <sub><strong>Desktop HTML Summary</strong> — Dark-themed migration report with Power Apps &amp; missing-software diff</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## 🛠️ High-Level Architecture
+
+```mermaid
+flowchart LR
+    UI["WPF Dark GUI / Silent CLI"] --> BE["Backup Engine (Robocopy + WMI VSS)"]
+    UI -->|UNC Share Auth| SMB["SMB / Network Storage"]
+    BE -->|"Portable Vault (AES-256-GCM)"| Vault["CredentialManager + Vault + Passwords + Wi-Fi + SSH"]
+    BE -->|"Files + Settings + Manifest.sha256"| Dest["Backup Folder or .zip Archive"]
+    Dest --> RE["Restore Engine (Active User or Staged Logon)"]
+    RE -->|"Immediate Session / Interactive Logon Overlay"| Target["Target Windows Profile + Shell Refresh"]
+    Target -->|"Ordered Pin Restore + Self-Destruct Cleanup"| Clean["Zero Residual Footprint + Desktop Summary"]
 ```
-ProfileShift/
-├── ProfileShift.csproj              # .NET 8 WPF Single-File Executable Configuration
-├── Program.cs                       # Entry Point (CLI Argument Router vs WPF GUI Startup)
-├── Core/
-│   ├── UserDetection.cs             # Local and domain user profile hive enumerator
-│   ├── BrowserDetector.cs           # Chrome, Edge, Firefox, Opera, Brave, Vivaldi profile scanner
-│   ├── FolderScanner.cs             # Folder indexer with system and cloud exclusion filters
-│   ├── SettingsMigrator.cs          # Registry, theme, wallpaper, printers & DISM app associations
-│   ├── PreFlightChecker.cs          # Disk space validation & warning service
-│   ├── CompressionManager.cs        # Zip archive creation & extraction
-│   ├── ReportGenerator.cs           # HTML desktop summary report generator
-│   ├── StartMenuMigrator.cs         # Windows 10/11 Start Menu and Taskbar layout migration
-│   ├── ScriptHookEngine.cs          # Pre-backup & post-restore script runner (.ps1 / .bat)
-│   ├── EnvironmentMigrator.cs       # HKCU\Environment export/import & setting change broadcast
-│   ├── UpdateChecker.cs             # GitHub Releases API version checker
-│   ├── BackupEngine.cs              # Multithreaded file transfer & integrity validation engine
-│   ├── RestoreEngine.cs             # Profile staging manager & scheduled logon task installer
-│   └── ConfigManager.cs             # JSON & YAML configuration serializers
-├── UI/
-│   ├── MainWindow.xaml / .cs        # Primary dark-theme WPF application window
-│   ├── StagingOverlayWindow.xaml    # Full-screen logon blocker & progress window
-│   └── Views/
-│       └── FolderPickerModal.xaml   # Hierarchical tree-view subfolder selection modal
-└── Utilities/
-    └── DwmHelper.cs                 # Native DWM dark title bar API integration
-```
 
 ---
 
-## Quick Start & Usage
+## ✨ Key Capabilities
+
+| Area | Capabilities |
+| :--- | :--- |
+| **Portable Single-File & Dual UI** | Self-contained .NET 8 WPF executable (`ProfileShift.exe`) with dark DWM title bars, animated collapsible accordion sections, in-app GitHub release downloader, searchable Log Viewer modal, and a silent headless CLI (`--backup`, `--restore`, `--restore-now`, `--config`, `--silent`). |
+| **Granular Folder & Browser Engine** | Multi-user detection via `ProfileList`, non-standard `%SystemDrive%` root scanner, async lazy-loaded tri-state subfolder tree picker, infinite recursion & reparse-point guards (`/XJ` + dynamic `/XD` + Robocopy `.rcj` job fallback), live size estimator, and per-browser selection across Chrome, Edge, Firefox, Opera, Opera GX, Brave, Vivaldi, Arc, Zen, Floorp, and Thunderbird. |
+| **Zero-AV-Risk & Native Credential Vault** | Exports Windows Credential Manager (`CredEnumerateW`/`CredWriteW`, lossless Base64 generic blobs), Windows Vault (`Windows.Security.Credentials.PasswordVault`), Chromium browser passwords (Native DPAPI/AES-GCM with `v20` App-Bound warning + Browser-Assisted RFC-4180 CSV workflow), Wi-Fi profiles (`netsh wlan`), and `.ssh` keys—all encrypted with versioned **AES-256-GCM** (`PBKDF2-SHA256`, 600k iterations, AAD header) and memory zeroing. |
+| **Personalization, Taskbar & Shell** | Per-user `NTUSER.DAT` offline/online hive reads (`RegistryHiveHelper`), themes, wallpaper image copy & live apply, desktop icon positions (`Bags\1\Desktop`), Start Menu (`LayoutModification.xml`, `start.bin`, `start2.bin`), user environment variables (`REG_EXPAND_SZ`-preserving), DISM app associations, deduplicated TCP/IP & UNC printer restoration, and instant `ShellRefreshHelper`. |
+| **Ordered Windows 11 Taskbar Pin Restore** | Captures exact left-to-right taskbar pins via `IPinnedList3::EnumObjects` + `.lnk` backup. On restore, unpins unwanted default icons first, attempts direct pin, and falls back on Win11 24H2+ to Windows' native `TaskbarManager.RequestPinAppListEntryAsync` Yes/No confirmation prompts in exact saved order—without leaving any background app running. |
+| **Power Apps, Drivers & Diagnostics** | Toggleable IT/MSP pack (`.rdp` shortcuts & MRU history, `rasphone.pbk` VPN phonebooks, PuTTY/WinSCP sessions, Windows Terminal, PowerShell profiles & history, VS Code settings & extensions list, Outlook signatures/AutoComplete/PST audit, Sticky Notes, user fonts), optional 3rd-party `pnputil` driver export/install, `winget` app export/import, and HTML desktop summary with missing-software diff. |
+| **Performance, Reliability & Safety** | Live Robocopy byte/speed/ETA streaming, `/XO /FFT` differential backups, WMI `Win32_ShadowCopy` locked-file snapshots (single-shadow cleanup), streaming Zip compression (with Zip-Slip guard), SHA-256 `Manifest.sha256` integrity checks, `--dry-run` previews, UNC `WNetAddConnection2` share login modal, smart split-process UAC elevation, and zero `cmd.exe /c` shell interpolation. |
+
+---
+
+## 🚀 Quick Start
 
 ### 1. Graphical User Interface (GUI)
-Launch `ProfileShift.exe` on any Windows 10 or 11 system:
-1. **Backup Tab**: Select the destination directory, check the target user accounts, adjust folder options (or launch the **Customize Subfolders** tree view picker), and click **Start Backup**.
-2. **Restore Tab**: Select a previously generated `ProfileShift_Backup_YYYYMMDD_HHMMSS` directory and click **Stage Migration Data**.
+Launch `ProfileShift.exe` on any Windows 10 or Windows 11 x64 system:
+
+1. **Backup (Export) Tab**:
+   - Select a local, USB, or authenticated SMB/UNC destination folder (media type & USB warnings display automatically).
+   - Pick target users, per-browser selections, OS settings/printers, Power Apps, optional VSS/Compression/Differential/Integrity/Driver toggles, or open **Customize Subfolders (Tree View)**.
+   - Click **Dry Run** to preview transfers without writing files, or **Start Backup** (passphrase encryption is prompted if credentials, browser passwords, Wi-Fi, or `.ssh` keys are included).
+2. **Restore (Import) Tab**:
+   - Browse to a `ProfileShift_Backup_YYYYMMDD_HHMMSS` directory or compressed `.zip` backup archive.
+   - Select which backed-up users to restore and optionally map each source username to a different target account.
+   - Choose **Restore Now (Active User)** for an instant in-session migration without logging out, or **Stage for First Logon** for accounts that haven't signed in yet.
 
 ### 2. Silent Command-Line Interface (CLI)
 
-#### Automated Backup (JSON or YAML)
+> [!TIP]
+> For automated scripts, provide the vault passphrase via `--passphrase-stdin` or the `PROFILESHIFT_PASSPHRASE` environment variable so secrets never appear in process command lines.
+
+#### Automated Backup (JSON or YAML Config)
 ```cmd
-ProfileShift.exe --backup --dest "E:\Backups" --config "C:\path\to\config.yaml" --silent
+set PROFILESHIFT_PASSPHRASE=YourStrongPassphrase
+ProfileShift.exe --backup --dest "E:\Backups" --config "C:\Configs\profile.yaml" --verify-integrity --silent
 ```
 
-#### Profile Restore Staging
+#### Immediate Active-User Restore or Staged First-Logon Restore
 ```cmd
-ProfileShift.exe --restore --src "E:\Backups\ProfileShift_Backup_20260810_174500" --silent
+echo YourStrongPassphrase | ProfileShift.exe --restore --src "E:\Backups\ProfileShift_Backup_20261208_170000" --restore-now --passphrase-stdin --silent
 ```
+
+#### Supported CLI Flags
+| Flag | Description |
+|---|---|
+| `--backup` / `--restore` / `--restore-now` | Select backup, staged first-logon restore, or immediate active-user restore |
+| `--dest <path>` / `--src <path>` | Backup destination folder or source backup folder / `.zip` archive |
+| `--config <file.yaml\|json>` | Apply full `MigrationConfig` selections, exclusions, thread count, and toggles |
+| `--map-user "old=new"` | Map a source backup username to a target local/domain/Entra account (repeatable) |
+| `--differential` / `--compress` | Reuse existing backup folder (`/XO /FFT`) or package output as a `.zip` archive |
+| `--vss` / `--include-drivers` | Snapshot locked files via WMI `Win32_ShadowCopy` / export or install 3rd-party drivers |
+| `--verify-integrity` / `--dry-run` | Generate/verify `Manifest.sha256` or simulate backup with Robocopy `/L` |
+| `--export-credentials` / `--export-browser-passwords` | Export Credential Manager/Vault and native Chromium passwords in CLI mode |
+| `--passphrase-stdin` / `PROFILESHIFT_PASSPHRASE` | Supply vault passphrase securely without exposing it in CLI arguments |
+| `--allow-hooks` | Explicitly authorize running `preBackupHookScript` / `postRestoreHookScript` |
+| `--silent` | Run non-interactively in headless mode |
 
 ---
 
-## Configuration Schema Example (YAML)
+## ⚙️ Configuration Schema Example (YAML)
 
 ```yaml
 robocopyThreads: 16
-preBackupHookScript: "C:\\Scripts\\PreBackup.ps1"
-postRestoreHookScript: "C:\\Scripts\\PostRestore.ps1"
+robocopyInterPacketGapMs: 0
+includeRootData: true
+includeUserProfiles: true
+includeBrowsers: true
+includeSettings: true
+includeSoftwareInventory: true
+includePowerApps: true
+exportWingetList: true
+verifyIntegrity: true
+differentialMode: false
+compressBackup: false
+useVss: false
+includeDrivers: false
+preBackupHookScript: ""
+postRestoreHookScript: ""
 selectedUsers:
   - tylerhats
 selectedRootFolders:
   - "C:\\Tools"
+excludedRootFolders: []
 userSelections:
   tylerhats:
     folders:
       - "C:\\Users\\tylerhats\\Desktop"
       - "C:\\Users\\tylerhats\\Documents"
+    excludedFolders:
+      - "C:\\Users\\tylerhats\\Documents\\LargeVM"
     browsers:
       - "AppData\\Local\\Google\\Chrome\\User Data"
       - "AppData\\Local\\Microsoft\\Edge\\User Data"
@@ -103,30 +173,52 @@ userSelections:
 
 ---
 
-## Building from Source
+## 🔒 Security & Zero-Footprint Design
 
-To build `ProfileShift.exe` from source, ensure [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) is installed:
+- **Portable AES-256-GCM Vault**: Credentials, Windows Vault entries, browser passwords, Wi-Fi PSKs, and `.ssh` keys are encrypted using `PSV2` format (`PBKDF2-SHA256`, 600,000 iterations, 128-bit random salt, 96-bit nonce, header AAD) with sensitive buffers zeroed via `CryptographicOperations.ZeroMemory` and temporary plaintext files shredded after collection or import.
+- **No `cmd.exe /c` Shell Interpolation**: Every external tool (`robocopy.exe`, `netsh.exe`, `dism.exe`, `reg.exe`, `net.exe`, `schtasks.exe`, `icacls.exe`, `pnputil.exe`) runs directly with `ArgumentList` and canonicalized path-traversal guards.
+- **Interactive Least-Privilege Staging & Auto-Cleanup**: Staged restores copy `ProfileShift.exe` locally into `C:\System_ProfileShift_Staging`, run per user interactively (`S-1-5-32-545`) when they sign in, preserve remaining users' data until each finishes, and automatically remove both the staging folder and scheduled tasks via `--cleanup-staging` once the final user completes—leaving zero persistent services or tray processes behind.
+
+---
+
+## 🏗️ Building from Source
+
+Requires [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) *(cross-compilation from Linux/macOS targets `net8.0-windows10.0.19041.0` directly using `EnableWindowsTargeting=true`)*.
+
+### Recommended Build Scripts
+
+Both helper scripts perform a clean Release single-file publish with native extraction, stripped PDBs, embedded PE resources/manifest, and output verification into `dist/ProfileShift.exe`:
+
+```bash
+# Linux / macOS cross-compile (also verifies PE/x64 headers, GUI subsystem, and version info)
+./scripts/build-portable.sh
+```
+
+```powershell
+# Windows PowerShell (add -Uncompressed if preferred over single-file compression)
+.\scripts\build-portable.ps1
+```
+
+### Manual `dotnet publish`
 
 ```bash
 # Clone the repository
-git clone https://github.com/TylerHats/UserMoveTool.git
+git clone https://github.com/TylerHats/ProfileShift.git
 cd UserMoveTool
 
 # Restore dependencies
 dotnet restore ProfileShift.csproj
 
-# Build Debug
-dotnet build ProfileShift.csproj
-
 # Publish Portable Single-File Binary (Windows x64)
-dotnet publish ProfileShift.csproj -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
+dotnet publish ProfileShift.csproj -c Release -r win-x64 --self-contained true \
+  -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true \
+  -p:DebugType=none -p:DebugSymbols=false
 ```
 
-The published portable executable will be generated at:
-`bin/Release/net8.0-windows/win-x64/publish/ProfileShift.exe`
+Published binary path: `bin/Release/net8.0-windows10.0.19041.0/win-x64/publish/ProfileShift.exe` (copied to `dist/ProfileShift.exe` when using the build scripts).
 
 ---
 
-## License
+## 📄 License
 
-This project is licensed under the [MIT License](LICENSE).
+Licensed under the [MIT License](LICENSE).

@@ -1,14 +1,19 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Threading;
 using Microsoft.Win32;
 using ProfileShift.Core;
 using ProfileShift.Models;
+using ProfileShift.UI.Views;
 using ProfileShift.Utilities;
 
 namespace ProfileShift.UI
@@ -16,9 +21,14 @@ namespace ProfileShift.UI
     public partial class MainWindow : Window
     {
         private List<UserProfile> _userProfiles = new List<UserProfile>();
+        private ObservableCollection<BrowserOption> _browserOptions = new ObservableCollection<BrowserOption>();
+        private ObservableCollection<RestoreUserMappingItem> _restoreUsers = new ObservableCollection<RestoreUserMappingItem>();
+
+        public ObservableCollection<string> AvailableTargetUsernames { get; } = new ObservableCollection<string>();
+
         private CancellationTokenSource? _cts;
-        private BackupEngine _backupEngine = new BackupEngine();
-        private RestoreEngine _restoreEngine = new RestoreEngine();
+        private readonly BackupEngine _backupEngine = new BackupEngine();
+        private readonly RestoreEngine _restoreEngine = new RestoreEngine();
 
         private Dictionary<string, List<string>>? _customUserFolders;
         private Dictionary<string, List<string>>? _customUserExcludedFolders;
@@ -26,73 +36,196 @@ namespace ProfileShift.UI
         private List<string>? _customExcludedRootFolders;
 
         private CancellationTokenSource? _estimateCts;
+        private readonly DispatcherTimer _estimateDebounceTimer;
+        private long _lastEstimatedBytes = -1;
         private bool _isAlreadyElevated;
+
+        private ReleaseInfo? _availableUpdate;
+        private string? _pendingTempCsvDirToShred;
+        private bool _restoreBackupHasMachineAdminTasks;
+        private bool _isUiReady;
 
         public MainWindow()
         {
+            _estimateDebounceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(400) };
+            _estimateDebounceTimer.Tick += async (_, _) =>
+            {
+                _estimateDebounceTimer.Stop();
+                await UpdateLiveEstimateAsync();
+            };
+
             InitializeComponent();
+            DataContext = this;
+
             Loaded += MainWindow_Loaded;
+            Closed += MainWindow_Closed;
 
             _backupEngine.LogMessage += (s, msg) => Log(msg);
-            _backupEngine.ProgressChanged += (s, e) => Dispatcher.Invoke(() =>
+            _backupEngine.ProgressChanged += (s, e) =>
             {
-                TxtStatus.Text = e.CurrentStatus;
-                MainProgressBar.Value = e.Percentage;
-                if (e.SpeedMbps > 0)
+                if (Dispatcher.HasShutdownStarted) return;
+                Dispatcher.Invoke(() =>
                 {
-                    TxtTelemetry.Text = $"Speed: {e.SpeedMbps:N2} MB/s | ETA: {e.EstimatedTimeRemaining:hh\\:mm\\:ss}";
-                }
-            });
+                    TxtStatus.Text = e.CurrentStatus;
+                    MainProgressBar.Value = e.Percentage;
+                    if (e.SpeedMbps > 0)
+                    {
+                        string fileHint = string.IsNullOrEmpty(e.CurrentFileName) ? "" : $" | {e.CurrentFileName}";
+                        TxtTelemetry.Text = $"{e.SpeedMbps:N2} MB/s | ETA: {e.EstimatedTimeRemaining:hh\\:mm\\:ss}{fileHint}";
+                    }
+                    else
+                    {
+                        TxtTelemetry.Text = string.Empty;
+                    }
+                });
+            };
 
             _restoreEngine.LogMessage += (s, msg) => Log(msg);
-            _restoreEngine.ProgressChanged += (s, pct) => Dispatcher.Invoke(() =>
+            _restoreEngine.ProgressChanged += (s, pct) =>
             {
-                MainProgressBar.Value = pct;
-            });
+                if (Dispatcher.HasShutdownStarted) return;
+                Dispatcher.Invoke(() => MainProgressBar.Value = pct);
+            };
         }
 
         private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
         {
             DwmHelper.EnableDarkModeTitleBar(this);
             LoadUserProfiles();
+            LoadDetectedBrowsersForUi();
+            PopulateCredentialSummary();
 
-            if (ChkRootData != null)
-            {
-                ChkRootData.Checked += async (s, ev) => await UpdateLiveEstimateAsync();
-                ChkRootData.Unchecked += async (s, ev) => await UpdateLiveEstimateAsync();
-            }
-
-            if (ChkUserProfiles != null)
-            {
-                ChkUserProfiles.Checked += async (s, ev) => await UpdateLiveEstimateAsync();
-                ChkUserProfiles.Unchecked += async (s, ev) => await UpdateLiveEstimateAsync();
-            }
-
-            if (ChkBrowsers != null)
-            {
-                ChkBrowsers.Checked += async (s, ev) => await UpdateLiveEstimateAsync();
-                ChkBrowsers.Unchecked += async (s, ev) => await UpdateLiveEstimateAsync();
-            }
+            LstRestoreUsers.ItemsSource = _restoreUsers;
 
             if (TxtBackupPath != null)
             {
-                TxtBackupPath.TextChanged += async (s, ev) => await UpdateLiveEstimateAsync();
+                TxtBackupPath.TextChanged += (_, _) =>
+                {
+                    UpdateMediaWarning(TxtBackupPath.Text);
+                    ScheduleLiveEstimate();
+                };
             }
 
             await UpdateLiveEstimateAsync();
 
-            // Check elevation state on startup
             _isAlreadyElevated = ElevatedHelper.IsAlreadyElevated();
+            _isUiReady = true;
             UpdateUacShieldVisibility();
 
-            var updateInfo = await UpdateChecker.CheckForUpdatesAsync();
-            if (updateInfo != null && updateInfo.IsNewer)
+            _availableUpdate = await UpdateChecker.CheckForUpdatesAsync();
+            if (_availableUpdate != null && _availableUpdate.IsNewer)
             {
-                Log($"Update Available: {updateInfo.TagName}. Download at {updateInfo.HtmlUrl}");
+                LblUpdateBanner.Text = $"Update available: {_availableUpdate.TagName} (current {_availableUpdate.CurrentVersion})";
+                UpdateBanner.Visibility = Visibility.Visible;
+                Log($"Update Available: {_availableUpdate.TagName} — {_availableUpdate.HtmlUrl}");
             }
         }
 
-        private async System.Threading.Tasks.Task UpdateLiveEstimateAsync()
+        private void MainWindow_Closed(object? sender, EventArgs e)
+        {
+            if (!string.IsNullOrEmpty(_pendingTempCsvDirToShred))
+            {
+                PortableEncryption.SecureDeleteDirectory(_pendingTempCsvDirToShred);
+                _pendingTempCsvDirToShred = null;
+            }
+        }
+
+        // --- Initialization & Live Estimate ---
+
+        private void LoadUserProfiles()
+        {
+            _userProfiles = UserDetection.GetLocalUserProfiles();
+            AvailableTargetUsernames.Clear();
+            foreach (var up in _userProfiles)
+            {
+                AvailableTargetUsernames.Add(up.Username);
+                up.PropertyChanged += (_, ev) =>
+                {
+                    if (ev.PropertyName == nameof(UserProfile.IsSelected))
+                    {
+                        LoadDetectedBrowsersForUi();
+                        UpdateUacShieldVisibility();
+                        ScheduleLiveEstimate();
+                    }
+                };
+            }
+            LstUsers.ItemsSource = _userProfiles;
+        }
+
+        private void LoadDetectedBrowsersForUi()
+        {
+            var previouslyChecked = new HashSet<string>(
+                _browserOptions.Where(b => b.IsSelected).Select(b => b.Name),
+                StringComparer.OrdinalIgnoreCase);
+            bool hasPreviousState = _browserOptions.Count > 0;
+
+            var aggregated = new Dictionary<string, BrowserOption>(StringComparer.OrdinalIgnoreCase);
+            var selectedUsers = _userProfiles.Where(u => u.IsSelected).ToList();
+            if (selectedUsers.Count == 0) selectedUsers = _userProfiles;
+
+            foreach (var user in selectedUsers)
+            {
+                foreach (var opt in BrowserDetector.GetAvailableBrowsers(user.ProfilePath))
+                {
+                    if (!opt.IsInstalled) continue;
+                    if (!aggregated.ContainsKey(opt.Name))
+                    {
+                        if (hasPreviousState)
+                            opt.IsSelected = previouslyChecked.Contains(opt.Name);
+
+                        opt.PropertyChanged += (_, ev) =>
+                        {
+                            if (ev.PropertyName == nameof(BrowserOption.IsSelected))
+                                ScheduleLiveEstimate();
+                        };
+                        aggregated[opt.Name] = opt;
+                    }
+                }
+            }
+
+            _browserOptions = new ObservableCollection<BrowserOption>(aggregated.Values);
+            LstBrowsers.ItemsSource = _browserOptions;
+        }
+
+        private void PopulateCredentialSummary()
+        {
+            try
+            {
+                var (rdp, net, gen, vault) = CredentialManagerExporter.GetCredentialSummary();
+                string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                var pwBrowsers = BrowserPasswordExporter.GetDetectedBrowsersWithPasswords(profile);
+                string browserText = pwBrowsers.Count > 0 ? string.Join(", ", pwBrowsers) : "None detected";
+                LblCredentialSummary.Text = $"Current session: {rdp} RDP, {net} Network, {gen} Generic, {vault} Vault | Browser password DBs: {browserText}";
+            }
+            catch
+            {
+                LblCredentialSummary.Text = string.Empty;
+            }
+        }
+
+        private void UpdateMediaWarning(string destPath)
+        {
+            var info = FolderScanner.DetectMediaInfo(destPath);
+            if (string.IsNullOrWhiteSpace(info.Message))
+            {
+                LblMediaWarning.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            LblMediaWarning.Text = info.Message;
+            LblMediaWarning.Foreground = (Brush)FindResource(info.IsWarning ? "AccentWarningBrush" : "AccentSuccessBrush");
+            LblMediaWarning.Visibility = Visibility.Visible;
+        }
+
+        private void ScheduleLiveEstimate()
+        {
+            if (!_isUiReady || _estimateDebounceTimer == null) return;
+            _lastEstimatedBytes = -1;
+            _estimateDebounceTimer.Stop();
+            _estimateDebounceTimer.Start();
+        }
+
+        private async Task UpdateLiveEstimateAsync()
         {
             _estimateCts?.Cancel();
             _estimateCts = new CancellationTokenSource();
@@ -109,10 +242,12 @@ namespace ProfileShift.UI
                 var roots = _customRootFolders ?? FolderScanner.GetRootDriveFolders(TxtBackupPath?.Text);
                 foldersToScan.AddRange(roots);
                 if (_customExcludedRootFolders != null)
-                {
                     allExclusions.AddRange(_customExcludedRootFolders);
-                }
             }
+
+            var checkedBrowserNames = new HashSet<string>(
+                _browserOptions.Where(b => b.IsSelected).Select(b => b.Name),
+                StringComparer.OrdinalIgnoreCase);
 
             foreach (var user in selectedUsers)
             {
@@ -124,27 +259,33 @@ namespace ProfileShift.UI
                     foldersToScan.AddRange(uFolders);
 
                     if (_customUserExcludedFolders != null && _customUserExcludedFolders.TryGetValue(user.Username, out var ce))
-                    {
                         allExclusions.AddRange(ce);
-                    }
                 }
 
                 if (ChkBrowsers?.IsChecked == true)
                 {
-                    var available = BrowserDetector.GetAvailableBrowsers(user.ProfilePath);
-                    foreach (var b in available.Where(b => b.IsInstalled))
+                    foreach (var b in BrowserDetector.GetAvailableBrowsers(user.ProfilePath).Where(b => b.IsInstalled && checkedBrowserNames.Contains(b.Name)))
                     {
                         string fullBPath = Path.Combine(user.ProfilePath, b.RelativePath);
                         if (Directory.Exists(fullBPath))
-                        {
                             foldersToScan.Add(fullBPath);
-                        }
                     }
                 }
             }
 
-            string destPath = TxtBackupPath?.Text ?? string.Empty;
-            if (!string.IsNullOrWhiteSpace(destPath))
+            string destPath = TxtBackupPath?.Text?.Trim() ?? string.Empty;
+            if (!string.IsNullOrWhiteSpace(destPath) &&
+                foldersToScan.Any(f =>
+                {
+                    try
+                    {
+                        string nf = Path.GetFullPath(f).TrimEnd('\\', '/');
+                        string nd = Path.GetFullPath(destPath).TrimEnd('\\', '/');
+                        return !string.Equals(nf, nd, StringComparison.OrdinalIgnoreCase) &&
+                               ExclusionFilter.IsSameOrSubdirectory(f, destPath);
+                    }
+                    catch { return false; }
+                }))
             {
                 allExclusions.Add(destPath);
             }
@@ -154,9 +295,14 @@ namespace ProfileShift.UI
                 var (bytes, count) = await FolderScanner.CalculateTotalStatsAsync(foldersToScan, allExclusions, token);
                 if (!token.IsCancellationRequested)
                 {
+                    _lastEstimatedBytes = bytes;
                     double gb = Math.Round(bytes / 1073741824.0, 2);
                     LblLiveEstimate.Text = $"Selected: {count:N0} files ({gb} GB)";
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                // Normal cancellation while typing/clicking; leave calculating state cleanly
             }
             catch
             {
@@ -164,96 +310,314 @@ namespace ProfileShift.UI
             }
         }
 
-        private void LoadUserProfiles()
-        {
-            _userProfiles = UserDetection.GetLocalUserProfiles();
-            foreach (var up in _userProfiles)
-            {
-                up.PropertyChanged += async (s, e) =>
-                {
-                    if (e.PropertyName == nameof(UserProfile.IsSelected))
-                    {
-                        await UpdateLiveEstimateAsync();
-                    }
-                };
-            }
-            LstUsers.ItemsSource = _userProfiles;
-        }
+        // --- Navigation & Updates ---
 
         private void BtnBackupTab_Click(object sender, RoutedEventArgs e)
         {
             PanelBackup.Visibility = Visibility.Visible;
             PanelRestore.Visibility = Visibility.Collapsed;
-            BtnBackupTab.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#36393F"));
-            BtnBackupTab.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#D9D9D9"));
-            BtnRestoreTab.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#2F3136"));
-            BtnRestoreTab.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#808080"));
+            BtnBackupTab.Background = (Brush)FindResource("BgPanelBrush");
+            BtnBackupTab.Foreground = (Brush)FindResource("TextMainBrush");
+            BtnRestoreTab.Background = (Brush)FindResource("BgDarkBrush");
+            BtnRestoreTab.Foreground = (Brush)FindResource("TextMutedBrush");
         }
 
         private void BtnRestoreTab_Click(object sender, RoutedEventArgs e)
         {
             PanelRestore.Visibility = Visibility.Visible;
             PanelBackup.Visibility = Visibility.Collapsed;
-            BtnRestoreTab.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#36393F"));
-            BtnRestoreTab.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#D9D9D9"));
-            BtnBackupTab.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#2F3136"));
-            BtnBackupTab.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#808080"));
+            BtnRestoreTab.Background = (Brush)FindResource("BgPanelBrush");
+            BtnRestoreTab.Foreground = (Brush)FindResource("TextMainBrush");
+            BtnBackupTab.Background = (Brush)FindResource("BgDarkBrush");
+            BtnBackupTab.Foreground = (Brush)FindResource("TextMutedBrush");
         }
+
+        private async void BtnDownloadUpdate_Click(object sender, RoutedEventArgs e)
+        {
+            if (_availableUpdate == null) return;
+
+            if (string.IsNullOrEmpty(_availableUpdate.DownloadUrl))
+            {
+                if (!string.IsNullOrEmpty(_availableUpdate.HtmlUrl))
+                    Process.Start(new ProcessStartInfo { FileName = _availableUpdate.HtmlUrl, UseShellExecute = true });
+                return;
+            }
+
+            var sfd = new SaveFileDialog
+            {
+                Filter = "Executable (*.exe)|*.exe",
+                FileName = $"ProfileShift_{_availableUpdate.TagName}.exe"
+            };
+            if (sfd.ShowDialog() != true) return;
+
+            BtnDownloadUpdate.IsEnabled = false;
+            try
+            {
+                var progress = new Progress<int>(p => Dispatcher.Invoke(() => MainProgressBar.Value = p));
+                bool ok = await UpdateChecker.DownloadUpdateAsync(_availableUpdate.DownloadUrl, sfd.FileName, progress);
+                if (ok)
+                {
+                    Log($"Update downloaded to: {sfd.FileName}");
+                    MessageBox.Show($"Downloaded {_availableUpdate.TagName} to:\n{sfd.FileName}", "Update Downloaded", MessageBoxButton.OK, MessageBoxImage.Information);
+                }
+                else
+                {
+                    MessageBox.Show("Download failed. Opening release page instead.", "Update Error", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    Process.Start(new ProcessStartInfo { FileName = _availableUpdate.HtmlUrl, UseShellExecute = true });
+                }
+            }
+            finally
+            {
+                BtnDownloadUpdate.IsEnabled = true;
+            }
+        }
+
+        private void BtnDismissUpdate_Click(object sender, RoutedEventArgs e)
+        {
+            UpdateBanner.Visibility = Visibility.Collapsed;
+        }
+
+        // --- Browse & Network Share ---
 
         private void BtnBrowseBackup_Click(object sender, RoutedEventArgs e)
         {
             var dialog = new OpenFolderDialog();
             if (dialog.ShowDialog() == true)
-            {
                 TxtBackupPath.Text = dialog.FolderName;
-            }
         }
 
         private void BtnBrowseRestore_Click(object sender, RoutedEventArgs e)
         {
             var dialog = new OpenFolderDialog();
             if (dialog.ShowDialog() == true)
-            {
                 TxtRestorePath.Text = dialog.FolderName;
+        }
+
+        private void BtnBrowseRestoreZip_Click(object sender, RoutedEventArgs e)
+        {
+            var dialog = new OpenFileDialog { Filter = "ProfileShift Zip Backup (*.zip)|*.zip|All Files (*.*)|*.*" };
+            if (dialog.ShowDialog() == true)
+                TxtRestorePath.Text = dialog.FileName;
+        }
+
+        private void BtnNetworkAuthBackup_Click(object sender, RoutedEventArgs e)
+        {
+            var modal = new NetworkAuthModal(TxtBackupPath.Text) { Owner = this };
+            if (modal.ShowDialog() == true && !string.IsNullOrEmpty(modal.ConnectedUncPath))
+            {
+                TxtBackupPath.Text = modal.ConnectedUncPath;
+                Log($"Connected to network share: {modal.ConnectedUncPath}");
             }
         }
+
+        private void BtnNetworkAuthRestore_Click(object sender, RoutedEventArgs e)
+        {
+            var modal = new NetworkAuthModal(TxtRestorePath.Text) { Owner = this };
+            if (modal.ShowDialog() == true && !string.IsNullOrEmpty(modal.ConnectedUncPath))
+            {
+                TxtRestorePath.Text = modal.ConnectedUncPath;
+                Log($"Connected to network share: {modal.ConnectedUncPath}");
+            }
+        }
+
+        private void BtnBrowsePreHook_Click(object sender, RoutedEventArgs e)
+        {
+            var dlg = new OpenFileDialog { Filter = "Script Files (*.ps1;*.bat;*.cmd)|*.ps1;*.bat;*.cmd|All Files (*.*)|*.*" };
+            if (dlg.ShowDialog() == true) TxtPreBackupHook.Text = dlg.FileName;
+        }
+
+        private void BtnBrowsePostHook_Click(object sender, RoutedEventArgs e)
+        {
+            var dlg = new OpenFileDialog { Filter = "Script Files (*.ps1;*.bat;*.cmd)|*.ps1;*.bat;*.cmd|All Files (*.*)|*.*" };
+            if (dlg.ShowDialog() == true) TxtPostRestoreHook.Text = dlg.FileName;
+        }
+
+        // --- Presets ---
+
+        private void BtnSavePreset_Click(object sender, RoutedEventArgs e)
+        {
+            var dlg = new SaveFileDialog
+            {
+                Filter = "YAML Config (*.yaml)|*.yaml|JSON Config (*.json)|*.json",
+                FileName = "ProfileShift_Preset.yaml"
+            };
+            if (dlg.ShowDialog() != true) return;
+
+            var cfg = new MigrationConfig
+            {
+                RobocopyThreads = ParseInt(TxtRobocopyThreads.Text, 16),
+                RobocopyInterPacketGapMs = ParseInt(TxtRobocopyIpg.Text, 0),
+                PreBackupHookScript = TxtPreBackupHook.Text.Trim(),
+                PostRestoreHookScript = TxtPostRestoreHook.Text.Trim(),
+                IncludeRootData = ChkRootData.IsChecked == true,
+                IncludeUserProfiles = ChkUserProfiles.IsChecked == true,
+                IncludeBrowsers = ChkBrowsers.IsChecked == true,
+                IncludeSettings = ChkSettings.IsChecked == true,
+                IncludePowerApps = ChkPowerApps.IsChecked == true,
+                IncludeSoftwareInventory = ChkSoftware.IsChecked == true,
+                VerifyIntegrity = ChkIntegrity.IsChecked == true,
+                DifferentialMode = ChkDifferential.IsChecked == true,
+                CompressBackup = ChkCompress.IsChecked == true,
+                UseVss = ChkVss.IsChecked == true,
+                IncludeDrivers = ChkDrivers.IsChecked == true,
+                SelectedUsers = _userProfiles.Where(u => u.IsSelected).Select(u => u.Username).ToList(),
+                SelectedRootFolders = _customRootFolders ?? new List<string>(),
+                ExcludedRootFolders = _customExcludedRootFolders ?? new List<string>()
+            };
+
+            if (dlg.FileName.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                ConfigManager.SaveConfigJson(cfg, dlg.FileName);
+            else
+                ConfigManager.SaveConfigYaml(cfg, dlg.FileName);
+
+            Log($"Saved config preset: {dlg.FileName}");
+        }
+
+        private void BtnLoadPreset_Click(object sender, RoutedEventArgs e)
+        {
+            var dlg = new OpenFileDialog { Filter = "Config Files (*.yaml;*.yml;*.json)|*.yaml;*.yml;*.json" };
+            if (dlg.ShowDialog() != true) return;
+
+            try
+            {
+                var cfg = ConfigManager.LoadAutoConfig(dlg.FileName);
+                if (cfg == null)
+                {
+                    MessageBox.Show("Failed to parse preset file.", "Preset Error", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+
+                TxtRobocopyThreads.Text = Math.Clamp(cfg.RobocopyThreads, 1, 128).ToString();
+                TxtRobocopyIpg.Text = Math.Max(0, cfg.RobocopyInterPacketGapMs).ToString();
+                TxtPreBackupHook.Text = cfg.PreBackupHookScript;
+                TxtPostRestoreHook.Text = cfg.PostRestoreHookScript;
+
+                ChkRootData.IsChecked = cfg.IncludeRootData;
+                ChkUserProfiles.IsChecked = cfg.IncludeUserProfiles;
+                ChkBrowsers.IsChecked = cfg.IncludeBrowsers;
+                ChkSettings.IsChecked = cfg.IncludeSettings;
+                ChkPowerApps.IsChecked = cfg.IncludePowerApps;
+                ChkSoftware.IsChecked = cfg.IncludeSoftwareInventory;
+                ChkIntegrity.IsChecked = cfg.VerifyIntegrity;
+                ChkDifferential.IsChecked = cfg.DifferentialMode;
+                ChkCompress.IsChecked = cfg.CompressBackup;
+                ChkVss.IsChecked = cfg.UseVss;
+                ChkDrivers.IsChecked = cfg.IncludeDrivers;
+
+                if (cfg.SelectedUsers.Count > 0)
+                {
+                    var wanted = new HashSet<string>(cfg.SelectedUsers, StringComparer.OrdinalIgnoreCase);
+                    foreach (var up in _userProfiles)
+                        up.IsSelected = wanted.Contains(up.Username);
+                }
+
+                if (cfg.SelectedRootFolders.Count > 0) _customRootFolders = new List<string>(cfg.SelectedRootFolders);
+                if (cfg.ExcludedRootFolders.Count > 0) _customExcludedRootFolders = new List<string>(cfg.ExcludedRootFolders);
+
+                UpdateUacShieldVisibility();
+                ScheduleLiveEstimate();
+                Log($"Loaded config preset: {dlg.FileName}");
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show($"Error loading preset: {ex.Message}", "Preset Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+        }
+
+        // --- Restore Source Inspection ---
 
         private void TxtRestorePath_TextChanged(object sender, TextChangedEventArgs e)
         {
-            string path = TxtRestorePath.Text;
-            if (Directory.Exists(path))
+            _restoreUsers.Clear();
+            _restoreBackupHasMachineAdminTasks = false;
+            LblRestoreCredentialInfo.Visibility = Visibility.Collapsed;
+            ChkIncludeDriversOnRestore.Visibility = Visibility.Collapsed;
+            ChkAllowPostRestoreHook.Visibility = Visibility.Collapsed;
+
+            string path = TxtRestorePath.Text.Trim();
+            if (string.IsNullOrWhiteSpace(path))
             {
+                UpdateUacShieldVisibility();
+                return;
+            }
+
+            try
+            {
+                if (File.Exists(path) && path.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                {
+                    LblRestoreCredentialInfo.Text = "Compressed .zip backup archive selected — will verify/extract automatically on restore.";
+                    LblRestoreCredentialInfo.Visibility = Visibility.Visible;
+                    UpdateUacShieldVisibility();
+                    return;
+                }
+
+                if (!Directory.Exists(path))
+                {
+                    UpdateUacShieldVisibility();
+                    return;
+                }
+
                 string jsonConfig = Path.Combine(path, "Migration.json");
                 string yamlConfig = Path.Combine(path, "Migration.yaml");
-                string cfg = File.Exists(jsonConfig) ? jsonConfig : yamlConfig;
+                string cfgPath = File.Exists(jsonConfig) ? jsonConfig : yamlConfig;
+                if (!File.Exists(cfgPath)) return;
 
-                if (File.Exists(cfg))
+                MigrationConfig? config = ConfigManager.LoadAutoConfig(cfgPath);
+                if (config == null) return;
+
+                string currentUser = Environment.UserName;
+                foreach (var srcUser in config.SelectedUsers)
                 {
-                    MigrationConfig? config = ConfigManager.LoadAutoConfig(cfg);
-                    if (config != null)
+                    string mappedTarget = config.UserNameMapping.TryGetValue(srcUser, out var m) && !string.IsNullOrWhiteSpace(m)
+                        ? m
+                        : (AvailableTargetUsernames.Any(a => string.Equals(a, srcUser, StringComparison.OrdinalIgnoreCase)) ? srcUser : currentUser);
+
+                    _restoreUsers.Add(new RestoreUserMappingItem
                     {
-                        LstRestoreUsers.ItemsSource = config.SelectedUsers;
-
-                        // Show credential info if available
-                        var credInfo = new List<string>();
-                        if (File.Exists(Path.Combine(path, "CredentialManager.dat")))
-                            credInfo.Add("✓ Credential Manager data");
-                        if (File.Exists(Path.Combine(path, "BrowserPasswords.dat")))
-                            credInfo.Add("✓ Browser passwords");
-
-                        if (credInfo.Count > 0)
-                        {
-                            LblRestoreCredentialInfo.Text = "This backup includes: " + string.Join(", ", credInfo);
-                            LblRestoreCredentialInfo.Visibility = Visibility.Visible;
-                        }
-                        else
-                        {
-                            LblRestoreCredentialInfo.Visibility = Visibility.Collapsed;
-                        }
-                    }
+                        SourceUsername = srcUser,
+                        TargetUsername = mappedTarget,
+                        IsSelected = true
+                    });
                 }
+
+                var credInfo = new List<string>();
+                if (File.Exists(Path.Combine(path, "CredentialManager.dat"))) credInfo.Add("✓ Credential Manager & Vault");
+                if (File.Exists(Path.Combine(path, "BrowserPasswords.dat"))) credInfo.Add("✓ Browser Passwords");
+                if (File.Exists(Path.Combine(path, "WifiProfiles.dat"))) credInfo.Add("✓ Encrypted Wi-Fi Keys");
+                if (File.Exists(Path.Combine(path, IntegrityVerifier.ManifestFileName)))
+                {
+                    credInfo.Add("✓ SHA-256 Manifest");
+                    ChkVerifyIntegrityOnRestore.IsChecked = true;
+                }
+
+                if (Directory.Exists(Path.Combine(path, "ExportedDrivers")))
+                {
+                    ChkIncludeDriversOnRestore.Visibility = Visibility.Visible;
+                }
+
+                if (!string.IsNullOrWhiteSpace(config.PostRestoreHookScript))
+                {
+                    ChkAllowPostRestoreHook.Content = $"Run Post-Restore Hook: {Path.GetFileName(config.PostRestoreHookScript)}";
+                    ChkAllowPostRestoreHook.Visibility = Visibility.Visible;
+                }
+
+                if (credInfo.Count > 0)
+                {
+                    LblRestoreCredentialInfo.Text = "Backup includes: " + string.Join(", ", credInfo);
+                    LblRestoreCredentialInfo.Visibility = Visibility.Visible;
+                }
+
+                _restoreBackupHasMachineAdminTasks = RestoreEngine.HasMachineWideRestoreTasks(path, config);
+
+                UpdateUacShieldVisibility();
+            }
+            catch (Exception ex)
+            {
+                Log($"[Warning] Could not inspect backup config: {ex.Message}");
             }
         }
+
+        // --- Folder Customizer ---
 
         private async void BtnCustomizeFolders_Click(object sender, RoutedEventArgs e)
         {
@@ -266,49 +630,81 @@ namespace ProfileShift.UI
 
             bool includeRoot = ChkRootData.IsChecked == true;
 
-            var modal = new Views.FolderPickerModal(
+            var modal = new FolderPickerModal(
                 selectedUsers,
                 includeRoot,
                 _customUserFolders,
                 _customUserExcludedFolders,
                 _customRootFolders,
-                _customExcludedRootFolders)
+                _customExcludedRootFolders,
+                TxtBackupPath.Text)
             {
                 Owner = this
             };
 
             if (modal.ShowDialog() == true)
             {
-                _customUserFolders = new Dictionary<string, List<string>>(modal.UserFoldersMap);
-                _customUserExcludedFolders = new Dictionary<string, List<string>>(modal.UserExcludedFoldersMap);
-                _customRootFolders = new List<string>(modal.SelectedRootFolders);
-                _customExcludedRootFolders = new List<string>(modal.ExcludedRootFolders);
+                _customUserFolders = new Dictionary<string, List<string>>(modal.UserFoldersMap, StringComparer.OrdinalIgnoreCase);
+                _customUserExcludedFolders = new Dictionary<string, List<string>>(modal.UserExcludedFoldersMap, StringComparer.OrdinalIgnoreCase);
 
-                int totalIncluded = _customUserFolders.Values.Sum(v => v.Count) + _customRootFolders.Count;
-                int totalExcluded = _customUserExcludedFolders.Values.Sum(v => v.Count) + _customExcludedRootFolders.Count;
+                if (includeRoot)
+                {
+                    _customRootFolders = new List<string>(modal.SelectedRootFolders);
+                    _customExcludedRootFolders = new List<string>(modal.ExcludedRootFolders);
+                }
+
+                int totalIncluded = _customUserFolders.Values.Sum(v => v.Count) + (_customRootFolders?.Count ?? 0);
+                int totalExcluded = _customUserExcludedFolders.Values.Sum(v => v.Count) + (_customExcludedRootFolders?.Count ?? 0);
 
                 Log($"Custom folder selection updated: {totalIncluded} top-level folders included, {totalExcluded} subfolders excluded.");
                 await UpdateLiveEstimateAsync();
             }
         }
 
-        // --- UAC Shield Logic ---
+        // --- Option Handlers & UAC Shield Visibility ---
+
+        private void EstimateOption_Changed(object sender, RoutedEventArgs e)
+        {
+            if (!_isUiReady) return;
+            ScheduleLiveEstimate();
+        }
+
+        private void ChkBrowsers_Changed(object sender, RoutedEventArgs e)
+        {
+            if (BrowserChecklistBorder != null)
+                BrowserChecklistBorder.IsEnabled = ChkBrowsers?.IsChecked == true;
+            if (!_isUiReady) return;
+            ScheduleLiveEstimate();
+        }
 
         private void ElevationOption_Changed(object sender, RoutedEventArgs e)
         {
+            if (!_isUiReady) return;
             UpdateUacShieldVisibility();
         }
 
         private void CredentialOption_Changed(object sender, RoutedEventArgs e)
         {
+            if (!_isUiReady) return;
             UpdateUacShieldVisibility();
 
-            // Show/hide password warning banner
             if (PasswordWarningBanner != null)
             {
                 bool showWarning = ChkBrowserPasswords?.IsChecked == true || ChkCredentialManager?.IsChecked == true;
                 PasswordWarningBanner.Visibility = showWarning ? Visibility.Visible : Visibility.Collapsed;
             }
+        }
+
+        private void RestoreMode_Changed(object sender, RoutedEventArgs e)
+        {
+            if (LblRestoreButton != null)
+            {
+                LblRestoreButton.Text = RadRestoreNow?.IsChecked == true
+                    ? "Restore Migration Data Now"
+                    : "Stage Migration Data for First Logon";
+            }
+            if (!_isUiReady) return;
+            UpdateUacShieldVisibility();
         }
 
         private void UpdateUacShieldVisibility()
@@ -317,30 +713,66 @@ namespace ProfileShift.UI
 
             if (_isAlreadyElevated)
             {
-                // Already running elevated — no shield needed on either button
                 UacShieldBackup.Visibility = Visibility.Collapsed;
                 UacShieldRestore.Visibility = Visibility.Collapsed;
                 return;
             }
 
-            // Backup: shield needed if any admin-requiring option is checked
-            // (Settings/DISM, WiFi profiles are always exported, so Settings checkbox controls this)
-            bool backupNeedsAdmin = ChkSettings?.IsChecked == true;
+            bool backupNeedsAdmin =
+                ChkSettings?.IsChecked == true ||
+                ChkVss?.IsChecked == true ||
+                ChkDrivers?.IsChecked == true ||
+                _userProfiles.Any(u => u.IsSelected && !string.Equals(u.Username, Environment.UserName, StringComparison.OrdinalIgnoreCase));
+
             UacShieldBackup.Visibility = backupNeedsAdmin ? Visibility.Visible : Visibility.Collapsed;
 
-            // Restore: always needs admin (staging folder, schtasks, icacls)
-            UacShieldRestore.Visibility = Visibility.Visible;
+            bool restoreNeedsAdmin = RadStageLogon?.IsChecked == true ||
+                                     ChkIncludeDriversOnRestore?.IsChecked == true ||
+                                     _restoreBackupHasMachineAdminTasks;
+            UacShieldRestore.Visibility = restoreNeedsAdmin ? Visibility.Visible : Visibility.Collapsed;
         }
 
-        // --- Backup ---
+        // --- Backup Execution ---
 
-        private async void BtnStartBackup_Click(object sender, RoutedEventArgs e)
+        private void BtnDryRun_Click(object sender, RoutedEventArgs e) => ExecuteBackupAsync(dryRun: true);
+        private void BtnStartBackup_Click(object sender, RoutedEventArgs e) => ExecuteBackupAsync(dryRun: false);
+
+        private async void ExecuteBackupAsync(bool dryRun)
         {
-            string dest = TxtBackupPath.Text;
-            if (string.IsNullOrWhiteSpace(dest) || !Directory.Exists(dest))
+            string dest = TxtBackupPath.Text.Trim();
+            if (string.IsNullOrWhiteSpace(dest))
             {
                 MessageBox.Show("Please select a valid destination folder.", "Validation Error", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
+            }
+
+            if (!Directory.Exists(dest))
+            {
+                bool rootExists = false;
+                try
+                {
+                    string? root = Path.GetPathRoot(Path.GetFullPath(dest));
+                    rootExists = !string.IsNullOrEmpty(root) && Directory.Exists(root);
+                }
+                catch { }
+
+                if (dryRun && rootExists)
+                {
+                    // Dry-run simulation never writes files, so allow non-existent target folder on an existing volume
+                }
+                else if (!dryRun && rootExists && MessageBox.Show(
+                    $"Destination folder does not exist:\n{dest}\n\nCreate this folder now?",
+                    "Create Destination Folder",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Question) == MessageBoxResult.Yes)
+                {
+                    Directory.CreateDirectory(dest);
+                }
+                else
+                {
+                    MessageBox.Show("Please select a valid destination folder.", "Validation Error", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
             }
 
             var selectedUsers = _userProfiles.Where(u => u.IsSelected).ToList();
@@ -350,20 +782,18 @@ namespace ProfileShift.UI
                 return;
             }
 
-            // Determine browser password export mode if enabled
             string browserPasswordMode = "native";
-            bool exportBrowserPasswords = ChkBrowserPasswords?.IsChecked == true;
+            bool exportBrowserPasswords = !dryRun && ChkBrowserPasswords?.IsChecked == true;
+            DateTime? assistedStartUtc = null;
 
             if (exportBrowserPasswords)
             {
                 var modeResult = MessageBox.Show(
                     "How would you like to export browser passwords?\n\n" +
                     "YES — Automated (Native)\n" +
-                    "Reads browser password databases directly. Faster and fully automated, " +
-                    "but may trigger behavior-based antivirus alerts on some endpoint protection systems.\n\n" +
+                    "Reads browser password databases directly. Faster, but Chrome/Edge v20 App-Bound keys or behavior-based AV may require Browser-Assisted export.\n\n" +
                     "NO — Browser-Assisted (Manual)\n" +
-                    "Opens each browser to its password manager page so you can export manually. " +
-                    "Zero antivirus risk, but requires you to click Export in each browser profile.\n\n" +
+                    "Opens each browser to its password manager page so you can export CSVs manually (zero AV risk; works for all v20 entries).\n\n" +
                     "CANCEL — Skip browser password export",
                     "Browser Password Export Mode",
                     MessageBoxButton.YesNoCancel,
@@ -376,310 +806,475 @@ namespace ProfileShift.UI
                 else if (modeResult == MessageBoxResult.No)
                 {
                     browserPasswordMode = "browser-assisted";
-                }
-                // Yes = "native" (default)
-            }
+                    assistedStartUtc = DateTime.UtcNow.AddSeconds(-5);
 
-            // If browser-assisted mode, launch browsers first and wait for user
-            if (exportBrowserPasswords && browserPasswordMode == "browser-assisted")
-            {
-                string currentUserProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-                var browserProfiles = BrowserPasswordExporter.GetBrowserProfilesForAssistedExport(currentUserProfile);
+                    string currentUserProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                    var browserProfiles = BrowserPasswordExporter.GetBrowserProfilesForAssistedExport(currentUserProfile);
 
-                if (browserProfiles.Count > 0)
-                {
-                    foreach (var (browser, profile, exePath) in browserProfiles)
+                    if (browserProfiles.Count > 0)
                     {
-                        Log($"Opening {browser} ({profile}) to password manager page...");
-                        BrowserPasswordExporter.OpenBrowserPasswordPage(browser, profile, exePath);
+                        foreach (var (browser, profile, exePath) in browserProfiles)
+                        {
+                            Log($"Opening {browser} ({profile}) to password manager page...");
+                            BrowserPasswordExporter.OpenBrowserPasswordPage(browser, profile, exePath);
+                        }
+
+                        MessageBox.Show(
+                            $"ProfileShift has opened {browserProfiles.Count} browser profile(s).\n\n" +
+                            "For each browser:\n" +
+                            "1. Click Export passwords\n" +
+                            "2. Confirm with your Windows PIN/password\n" +
+                            "3. Save the CSV to your Downloads folder\n\n" +
+                            "Click OK when finished — ProfileShift will encrypt and shred the CSVs before copying Downloads.",
+                            "Export Browser Passwords",
+                            MessageBoxButton.OK,
+                            MessageBoxImage.Information);
                     }
-
-                    MessageBox.Show(
-                        $"ProfileShift has opened {browserProfiles.Count} browser profile(s) to their password manager pages.\n\n" +
-                        "For each browser:\n" +
-                        "1. Click the ⋮ (three dots) menu near \"Saved Passwords\"\n" +
-                        "2. Click \"Export passwords\"\n" +
-                        "3. Confirm with your Windows PIN/password\n" +
-                        "4. Save the CSV to your Downloads folder\n\n" +
-                        "Click OK when you have finished exporting from all browsers.",
-                        "Export Browser Passwords",
-                        MessageBoxButton.OK,
-                        MessageBoxImage.Information);
                 }
             }
 
-            BtnStartBackup.IsEnabled = false;
-            BtnCancelBackup.IsEnabled = true;
-            _cts = new CancellationTokenSource();
-
-            var rootFolders = ChkRootData.IsChecked == true
-                ? (_customRootFolders ?? FolderScanner.GetRootDriveFolders(dest))
-                : new List<string>();
-
-            var userFoldersMap = new Dictionary<string, List<string>>();
-            var userBrowsersMap = new Dictionary<string, List<string>>();
-
-            foreach (var user in selectedUsers)
-            {
-                if (ChkUserProfiles.IsChecked == true)
-                {
-                    userFoldersMap[user.Username] = _customUserFolders != null && _customUserFolders.TryGetValue(user.Username, out var uFolders)
-                        ? uFolders
-                        : FolderScanner.GetUserSelectableFolders(user.ProfilePath);
-                }
-
-                if (ChkBrowsers.IsChecked == true)
-                {
-                    var available = BrowserDetector.GetAvailableBrowsers(user.ProfilePath);
-                    userBrowsersMap[user.Username] = available.Where(b => b.IsInstalled).Select(b => b.RelativePath).ToList();
-                }
-            }
-
-            bool exportCredentialManager = ChkCredentialManager?.IsChecked == true;
+            bool exportCredentialManager = !dryRun && ChkCredentialManager?.IsChecked == true;
             bool needsPassphrase = exportCredentialManager || exportBrowserPasswords;
             string credentialPassphrase = string.Empty;
 
             if (needsPassphrase)
             {
-                // Prompt for a passphrase to encrypt the credential exports
                 credentialPassphrase = PromptForPassphrase(
-                    "Set Credential Export Passphrase",
-                    "Enter a passphrase to encrypt your exported credentials.\n" +
-                    "You will need this same passphrase when restoring on the target machine.\n\n" +
-                    "This protects your passwords in the backup folder.");
+                    "Set Backup Vault Passphrase",
+                    "Enter and confirm a passphrase to encrypt credentials, Wi-Fi keys, and SSH private keys with AES-256-GCM.",
+                    requireConfirmation: true);
 
                 if (string.IsNullOrEmpty(credentialPassphrase))
                 {
-                    Log("Credential export cancelled — no passphrase provided.");
+                    Log("[Warning] Credential export cancelled — no passphrase provided.");
                     exportCredentialManager = false;
                     exportBrowserPasswords = false;
                 }
             }
 
-            bool success = await _backupEngine.RunBackupAsync(
-                dest, selectedUsers, rootFolders, userFoldersMap, userBrowsersMap, _cts.Token,
-                exportCredentialManager: exportCredentialManager,
-                exportBrowserPasswords: exportBrowserPasswords,
-                browserPasswordMode: browserPasswordMode,
-                credentialPassphrase: credentialPassphrase,
-                userExcludedFoldersMap: _customUserExcludedFolders,
-                excludedRootFolders: _customExcludedRootFolders);
+            BtnStartBackup.IsEnabled = false;
+            BtnDryRun.IsEnabled = false;
+            BtnCancelBackup.IsEnabled = true;
+            _cts = new CancellationTokenSource();
 
-            // If browser-assisted mode, collect the CSVs after backup
-            if (success && exportBrowserPasswords && browserPasswordMode == "browser-assisted")
+            try
             {
-                // Find the backup directory that was just created
-                var latestBackup = Directory.GetDirectories(dest, "ProfileShift_Backup_*")
-                    .OrderByDescending(d => d)
-                    .FirstOrDefault();
+                var rootFolders = ChkRootData.IsChecked == true
+                    ? (_customRootFolders ?? FolderScanner.GetRootDriveFolders(dest))
+                    : new List<string>();
 
-                if (latestBackup != null)
+                var userFoldersMap = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+                var userBrowsersMap = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+                var checkedBrowserNames = new HashSet<string>(
+                    _browserOptions.Where(b => b.IsSelected).Select(b => b.Name),
+                    StringComparer.OrdinalIgnoreCase);
+
+                foreach (var user in selectedUsers)
                 {
-                    Log("Collecting exported browser password CSVs...");
-                    BrowserPasswordExporter.CollectAssistedExportCSVs(latestBackup, credentialPassphrase, msg => Log(msg));
+                    if (ChkUserProfiles.IsChecked == true)
+                    {
+                        userFoldersMap[user.Username] = _customUserFolders != null && _customUserFolders.TryGetValue(user.Username, out var uFolders)
+                            ? uFolders
+                            : FolderScanner.GetUserSelectableFolders(user.ProfilePath);
+                    }
+
+                    if (ChkBrowsers.IsChecked == true)
+                    {
+                        var available = BrowserDetector.GetAvailableBrowsers(user.ProfilePath);
+                        userBrowsersMap[user.Username] = available
+                            .Where(b => b.IsInstalled && checkedBrowserNames.Contains(b.Name))
+                            .Select(b => b.RelativePath)
+                            .ToList();
+                    }
+                }
+
+                var options = new BackupOptions
+                {
+                    IncludeRootData = ChkRootData.IsChecked == true,
+                    IncludeUserProfiles = ChkUserProfiles.IsChecked == true,
+                    IncludeBrowsers = ChkBrowsers.IsChecked == true,
+                    IncludeSettings = ChkSettings.IsChecked == true,
+                    IncludePowerApps = ChkPowerApps.IsChecked == true,
+                    IncludeSoftwareInventory = ChkSoftware.IsChecked == true,
+                    ExportWingetList = ChkSoftware.IsChecked == true,
+                    VerifyIntegrity = ChkIntegrity.IsChecked == true,
+                    DifferentialMode = ChkDifferential.IsChecked == true,
+                    CompressBackup = ChkCompress.IsChecked == true,
+                    UseVss = ChkVss.IsChecked == true,
+                    IncludeDrivers = ChkDrivers.IsChecked == true,
+                    DryRun = dryRun,
+                    RobocopyThreads = ParseInt(TxtRobocopyThreads.Text, 16),
+                    RobocopyInterPacketGapMs = ParseInt(TxtRobocopyIpg.Text, 0),
+                    PreBackupHookScript = TxtPreBackupHook.Text.Trim(),
+                    PostRestoreHookScript = TxtPostRestoreHook.Text.Trim(),
+                    AllowHooks = true,
+                    ExportCredentialManager = exportCredentialManager,
+                    ExportBrowserPasswords = exportBrowserPasswords,
+                    BrowserPasswordMode = browserPasswordMode,
+                    CredentialPassphrase = credentialPassphrase,
+                    PreCalculatedBytes = dryRun ? -1 : _lastEstimatedBytes
+                };
+
+                var result = await _backupEngine.RunBackupAsync(
+                    dest, selectedUsers, rootFolders, userFoldersMap, userBrowsersMap,
+                    _cts.Token, options, _customUserExcludedFolders, _customExcludedRootFolders, assistedStartUtc);
+
+                if (result.V20BlockedBrowsers.Count > 0)
+                {
+                    MessageBox.Show(
+                        "Some browsers use Windows App-Bound Encryption (v20) which blocks native extraction:\n\n" +
+                        string.Join(", ", result.V20BlockedBrowsers) +
+                        "\n\nTip: Re-run browser password export using 'Browser-Assisted (Manual)' mode to export v20 passwords cleanly.",
+                        "App-Bound Password Notice",
+                        MessageBoxButton.OK,
+                        MessageBoxImage.Warning);
+                }
+
+                if (result.Success)
+                {
+                    string summary = dryRun
+                        ? "Dry-run simulation finished cleanly! Check the log output for details."
+                        : $"Backup completed!\nFolder: {result.BackupFolderPath}" +
+                          (string.IsNullOrEmpty(result.ArchivePath) ? "" : $"\nArchive: {result.ArchivePath}") +
+                          (result.HadCopyErrors ? "\n\nNote: One or more locked/inaccessible files raised Robocopy warnings — review Logs." : "");
+
+                    MessageBox.Show(summary, dryRun ? "Dry Run Complete" : "Backup Complete", MessageBoxButton.OK,
+                        result.HadCopyErrors ? MessageBoxImage.Warning : MessageBoxImage.Information);
                 }
             }
-
-            BtnStartBackup.IsEnabled = true;
-            BtnCancelBackup.IsEnabled = false;
-
-            if (success)
+            catch (Exception ex)
             {
-                MessageBox.Show("Backup completed successfully!", "Success", MessageBoxButton.OK, MessageBoxImage.Information);
+                Log($"[Error] Unexpected backup failure: {ex.Message}");
+                MessageBox.Show($"Backup failed: {ex.Message}", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+            finally
+            {
+                BtnStartBackup.IsEnabled = true;
+                BtnDryRun.IsEnabled = true;
+                BtnCancelBackup.IsEnabled = false;
+                TxtTelemetry.Text = string.Empty;
             }
         }
 
         private void BtnCancelBackup_Click(object sender, RoutedEventArgs e)
         {
             _cts?.Cancel();
-            Log("Cancelling operation...");
+            Log("[Warning] Cancelling operation...");
         }
 
-        // --- Restore ---
+        // --- Restore Execution ---
 
         private async void BtnStartRestore_Click(object sender, RoutedEventArgs e)
         {
-            string src = TxtRestorePath.Text;
-            if (string.IsNullOrWhiteSpace(src) || !Directory.Exists(src))
+            string src = TxtRestorePath.Text.Trim();
+            bool validDir = Directory.Exists(src);
+            bool validZip = File.Exists(src) && src.EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
+
+            if (string.IsNullOrWhiteSpace(src) || (!validDir && !validZip))
             {
-                MessageBox.Show("Please select a valid backup source folder.", "Validation Error", MessageBoxButton.OK, MessageBoxImage.Warning);
+                MessageBox.Show("Please select a valid backup folder or .zip archive.", "Validation Error", MessageBoxButton.OK, MessageBoxImage.Warning);
                 return;
             }
 
-            var selectedUsers = LstRestoreUsers.ItemsSource as List<string> ?? new List<string>();
-            if (selectedUsers.Count == 0)
+            BtnStartRestore.IsEnabled = false;
+            try
             {
-                MessageBox.Show("No users available to restore.", "Validation Error", MessageBoxButton.OK, MessageBoxImage.Warning);
-                return;
-            }
+                string? tempZipExtracted = null;
+                string resolvedSrc = src;
 
-            // Restore always requires elevation for staging folder + schtasks
-            if (!_isAlreadyElevated)
-            {
-                string usersArg = string.Join("|", selectedUsers);
-                bool elevated = ElevatedHelper.RunElevatedRestoreTasks(src, usersArg, msg => Log(msg));
-
-                if (!elevated)
+                if (validZip)
                 {
-                    MessageBox.Show("Restore requires administrator privileges. Please approve the UAC prompt.", "Elevation Required", MessageBoxButton.OK, MessageBoxImage.Warning);
-                    return;
+                    var (resPath, extRoot) = RestoreEngine.ResolveBackupDirectory(src, msg => Log(msg));
+                    resolvedSrc = resPath;
+                    tempZipExtracted = extRoot;
                 }
-            }
 
-            // Check if credential exports exist in the backup source
-            string credManagerFile = Path.Combine(src, "CredentialManager.dat");
-            string browserPwFile = Path.Combine(src, "BrowserPasswords.dat");
-            bool hasCredentials = File.Exists(credManagerFile) || File.Exists(browserPwFile);
-            string passphrase = string.Empty;
-
-            if (hasCredentials)
-            {
-                passphrase = PromptForPassphrase(
-                    "Credential Import Passphrase",
-                    "Saved credentials (passwords, RDP, etc.) were found in this backup.\n" +
-                    "Enter the passphrase set during backup to restore credentials for the current user.\n\n" +
-                    "If skipped, profile data will be restored without passwords.");
-
-                if (!string.IsNullOrEmpty(passphrase))
+                try
                 {
-                    string currentUsername = Environment.UserName;
-                    bool currentUserIsTarget = selectedUsers.Any(u => u.Equals(currentUsername, StringComparison.OrdinalIgnoreCase));
+                    string cfgPath = Path.Combine(resolvedSrc, "Migration.json");
+                    if (!File.Exists(cfgPath)) cfgPath = Path.Combine(resolvedSrc, "Migration.yaml");
+                    MigrationConfig? loadedCfg = File.Exists(cfgPath) ? ConfigManager.LoadAutoConfig(cfgPath) : null;
 
-                    if (currentUserIsTarget)
+                    var selectedMappings = _restoreUsers.Where(u => u.IsSelected).ToList();
+                    var selectedSourceUsers = selectedMappings.Count > 0
+                        ? selectedMappings.Select(m => m.SourceUsername).ToList()
+                        : (loadedCfg?.SelectedUsers ?? new List<string>());
+
+                    if (selectedSourceUsers.Count == 0)
                     {
-                        Log("Restoring credentials for current user session...");
-                        if (File.Exists(credManagerFile))
+                        MessageBox.Show("No users selected to restore.", "Validation Error", MessageBoxButton.OK, MessageBoxImage.Warning);
+                        return;
+                    }
+
+                    var userMapping = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var m in selectedMappings)
+                    {
+                        if (!string.IsNullOrWhiteSpace(m.TargetUsername))
+                            userMapping[m.SourceUsername] = m.TargetUsername.Trim();
+                    }
+
+                    // Prompt once for passphrase if backup has encrypted files
+                    bool hasSecrets =
+                        File.Exists(Path.Combine(resolvedSrc, "CredentialManager.dat")) ||
+                        File.Exists(Path.Combine(resolvedSrc, "BrowserPasswords.dat")) ||
+                        File.Exists(Path.Combine(resolvedSrc, "WifiProfiles.dat")) ||
+                        Directory.GetFiles(resolvedSrc, "SshVault.dat", SearchOption.AllDirectories).Length > 0;
+
+                    string passphrase = string.Empty;
+                    if (hasSecrets)
+                    {
+                        passphrase = PromptForPassphrase(
+                            "Enter Backup Vault Passphrase",
+                            "Encrypted credentials, Wi-Fi profiles, or SSH keys were found in this backup.\nEnter the passphrase set during backup (or Cancel to restore files/settings without secrets).",
+                            requireConfirmation: false);
+                    }
+
+                    var options = new RestoreOptions
+                    {
+                        BackupSourcePath = resolvedSrc,
+                        SelectedSourceUsers = selectedSourceUsers,
+                        UserMapping = userMapping,
+                        VerifyIntegrity = ChkVerifyIntegrityOnRestore.IsChecked == true,
+                        IncludeDrivers = ChkIncludeDriversOnRestore.IsChecked == true,
+                        AllowPostRestoreHook = ChkAllowPostRestoreHook.IsChecked == true,
+                        Passphrase = passphrase
+                    };
+
+                    if (RadRestoreNow.IsChecked == true)
+                    {
+                        var res = await _restoreEngine.RunImmediateActiveUserRestoreAsync(
+                            options,
+                            () => Dispatcher.Invoke(() => { try { Activate(); } catch { } }),
+                            fn => Dispatcher.InvokeAsync(fn).Task.Unwrap());
+
+                        if (res.PasswordImportResult != null && !string.IsNullOrEmpty(res.PasswordImportResult.TempCsvDirectory))
                         {
-                            CredentialManagerExporter.ImportCredentials(src, passphrase, msg => Log(msg));
+                            _pendingTempCsvDirToShred = res.PasswordImportResult.TempCsvDirectory;
+                            var shredChoice = MessageBox.Show(
+                                $"Browser passwords have been prepared in temporary CSV files:\n{_pendingTempCsvDirToShred}\n\n" +
+                                "Import them in the opened browser password manager pages now.\n\n" +
+                                "Click OK once finished to securely SHRED the temporary CSV files from disk!",
+                                "Import Browser Passwords & Shred Temp CSVs",
+                                MessageBoxButton.OKCancel,
+                                MessageBoxImage.Information);
+
+                            if (shredChoice == MessageBoxResult.OK)
+                            {
+                                PortableEncryption.SecureDeleteDirectory(_pendingTempCsvDirToShred);
+                                _pendingTempCsvDirToShred = null;
+                                Log("Temporary browser password CSV files shredded securely.");
+                            }
                         }
 
-                        if (File.Exists(browserPwFile))
+                        if (res.Success)
                         {
-                            BrowserPasswordExporter.ImportBrowserPasswords(src, passphrase, msg => Log(msg));
+                            MessageBox.Show("Active-user migration restore completed! A summary report has been placed on your Desktop.", "Restore Complete", MessageBoxButton.OK, MessageBoxImage.Information);
                         }
                     }
                     else
                     {
-                        Log("Note: Credentials are only restorable to the active user session. Staging remaining profile data for target user(s).");
+                        // Staged mode: also restore active user credentials immediately if current user is targeted
+                        string currentUser = Environment.UserName;
+                        bool currentUserTargeted = selectedSourceUsers.Any(u => string.Equals(u, currentUser, StringComparison.OrdinalIgnoreCase)) ||
+                                                   userMapping.Values.Any(v => string.Equals(v, currentUser, StringComparison.OrdinalIgnoreCase));
+
+                        if (!string.IsNullOrEmpty(passphrase) && currentUserTargeted)
+                        {
+                            if (File.Exists(Path.Combine(resolvedSrc, "CredentialManager.dat")))
+                                CredentialManagerExporter.ImportCredentials(resolvedSrc, passphrase, msg => Log(msg));
+
+                            if (File.Exists(Path.Combine(resolvedSrc, "BrowserPasswords.dat")))
+                            {
+                                var pwRes = BrowserPasswordExporter.ImportBrowserPasswords(resolvedSrc, passphrase, msg => Log(msg));
+                                if (!string.IsNullOrEmpty(pwRes.TempCsvDirectory))
+                                    _pendingTempCsvDirToShred = pwRes.TempCsvDirectory;
+                            }
+                        }
+
+                        bool stagedOk;
+                        if (!_isAlreadyElevated)
+                        {
+                            // Run elevated staging ONCE asynchronously so GUI stays responsive
+                            stagedOk = await Task.Run(() => ElevatedHelper.RunElevatedRestoreStage(resolvedSrc, options, msg => Log(msg)));
+                        }
+                        else
+                        {
+                            stagedOk = await _restoreEngine.StageRestoreAsync(options);
+                        }
+
+                        if (stagedOk)
+                        {
+                            MessageBox.Show(
+                                "Profile staging completed successfully!\nWhen target user(s) log in, interactive integration will run automatically and clean up afterward.",
+                                "Staging Complete",
+                                MessageBoxButton.OK,
+                                MessageBoxImage.Information);
+                        }
+                        else
+                        {
+                            MessageBox.Show("Staging failed or UAC was cancelled. Review the logs for details.", "Staging Error", MessageBoxButton.OK, MessageBoxImage.Warning);
+                        }
                     }
                 }
-                else
+                finally
                 {
-                    Log("Credential import skipped — no passphrase provided.");
+                    if (!string.IsNullOrEmpty(tempZipExtracted))
+                    {
+                        try { Directory.Delete(tempZipExtracted, true); } catch { }
+                    }
                 }
             }
-
-            BtnStartRestore.IsEnabled = false;
-            bool success = await _restoreEngine.StageRestoreAsync(src, selectedUsers);
-            BtnStartRestore.IsEnabled = true;
-
-            if (success)
+            catch (Exception ex)
             {
-                MessageBox.Show("Profile staging completed successfully! When target user(s) log in for the first time, profile integration will run automatically.", "Staging Complete", MessageBoxButton.OK, MessageBoxImage.Information);
+                Log($"[Error] Unexpected restore failure: {ex.Message}");
+                MessageBox.Show($"Restore error: {ex.Message}", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+            finally
+            {
+                BtnStartRestore.IsEnabled = true;
             }
         }
 
-        // --- Logs ---
+        // --- Logs & Helpers ---
 
         private void BtnViewLogs_Click(object sender, RoutedEventArgs e)
         {
             var lines = TxtLog.Text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-            var modal = new Views.LogViewerModal(lines)
-            {
-                Owner = this
-            };
+            var modal = new LogViewerModal(lines) { Owner = this };
             modal.ShowDialog();
         }
 
         private void Log(string message)
         {
+            if (Dispatcher.HasShutdownStarted) return;
             Dispatcher.Invoke(() =>
             {
                 string timestamp = DateTime.Now.ToString("HH:mm:ss");
-                TxtLog.AppendText($"[{timestamp}] {message}\n");
+                string formatted = message.StartsWith("[Info]", StringComparison.OrdinalIgnoreCase) ||
+                                   message.StartsWith("[Warning]", StringComparison.OrdinalIgnoreCase) ||
+                                   message.StartsWith("[Error]", StringComparison.OrdinalIgnoreCase)
+                    ? $"[{timestamp}] {message}"
+                    : $"[{timestamp}] [Info] {message}";
+
+                TxtLog.AppendText(formatted + "\n");
                 TxtLog.ScrollToEnd();
             });
         }
 
-        /// <summary>
-        /// Shows a passphrase input dialog. Returns the entered passphrase,
-        /// or empty string if cancelled.
-        /// </summary>
-        private string PromptForPassphrase(string title, string message)
+        private static int ParseInt(string? text, int fallback) =>
+            int.TryParse(text?.Trim(), out int val) ? val : fallback;
+
+        private string PromptForPassphrase(string title, string message, bool requireConfirmation)
         {
             var dialog = new Window
             {
                 Title = title,
-                Width = 420,
-                Height = 230,
+                Width = 440,
+                MinHeight = requireConfirmation ? 260 : 210,
+                SizeToContent = SizeToContent.Height,
+                Icon = Icon,
                 WindowStartupLocation = WindowStartupLocation.CenterOwner,
                 Owner = this,
                 ResizeMode = ResizeMode.NoResize,
-                Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#2F3136")),
-                Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#D9D9D9")),
+                Background = (Brush)FindResource("BgDarkBrush"),
+                Foreground = (Brush)FindResource("TextMainBrush"),
                 FontFamily = new FontFamily("Segoe UI"),
                 FontSize = 13
             };
+            dialog.SourceInitialized += (_, _) => DwmHelper.EnableDarkModeTitleBar(dialog);
 
             var stack = new StackPanel { Margin = new Thickness(16) };
-
-            var msgBlock = new TextBlock
+            stack.Children.Add(new TextBlock
             {
                 Text = message,
                 TextWrapping = TextWrapping.Wrap,
-                Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#D9D9D9")),
+                Foreground = (Brush)FindResource("TextMainBrush"),
                 Margin = new Thickness(0, 0, 0, 12)
-            };
-            stack.Children.Add(msgBlock);
+            });
 
             var pwBox = new PasswordBox
             {
-                Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#40444B")),
-                Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#D9D9D9")),
-                BorderBrush = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#202225")),
-                Padding = new Thickness(6),
-                FontSize = 14,
                 Height = 32,
-                Margin = new Thickness(0, 0, 0, 16)
+                Margin = new Thickness(0, 0, 0, 10)
             };
             stack.Children.Add(pwBox);
 
-            var btnPanel = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+            PasswordBox? confirmBox = null;
+            if (requireConfirmation)
+            {
+                stack.Children.Add(new TextBlock
+                {
+                    Text = "Confirm Passphrase:",
+                    Foreground = (Brush)FindResource("TextMutedBrush"),
+                    FontSize = 12,
+                    Margin = new Thickness(0, 0, 0, 4)
+                });
+                confirmBox = new PasswordBox
+                {
+                    Height = 32,
+                    Margin = new Thickness(0, 0, 0, 10)
+                };
+                stack.Children.Add(confirmBox);
+            }
 
+            var errText = new TextBlock
+            {
+                Text = string.Empty,
+                Foreground = (Brush)FindResource("AccentDangerBrush"),
+                FontSize = 11.5,
+                Margin = new Thickness(0, 0, 0, 6)
+            };
+            stack.Children.Add(errText);
+
+            var btnPanel = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
             var btnOk = new Button
             {
                 Content = "OK",
-                Width = 80,
+                Width = 84,
                 Height = 30,
-                Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#7289DA")),
+                Background = (Brush)FindResource("AccentPrimaryBrush"),
                 Foreground = Brushes.White,
+                FontWeight = FontWeights.Bold,
                 Margin = new Thickness(0, 0, 8, 0),
                 IsDefault = true
             };
-            btnOk.Click += (s, ev) => { dialog.DialogResult = true; dialog.Close(); };
-            btnPanel.Children.Add(btnOk);
+            btnOk.Click += (_, _) =>
+            {
+                if (string.IsNullOrEmpty(pwBox.Password))
+                {
+                    errText.Text = "Passphrase cannot be empty.";
+                    return;
+                }
+                if (requireConfirmation && pwBox.Password.Length < 4)
+                {
+                    errText.Text = "Please enter at least 4 characters.";
+                    return;
+                }
+                if (requireConfirmation && confirmBox != null && pwBox.Password != confirmBox.Password)
+                {
+                    errText.Text = "Passphrases do not match.";
+                    return;
+                }
+                dialog.DialogResult = true;
+                dialog.Close();
+            };
 
             var btnCancel = new Button
             {
                 Content = "Cancel",
-                Width = 80,
+                Width = 84,
                 Height = 30,
-                Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#40444B")),
-                Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#D9D9D9")),
+                Background = (Brush)FindResource("BgInputBrush"),
+                Foreground = (Brush)FindResource("TextMainBrush"),
                 IsCancel = true
             };
-            btnPanel.Children.Add(btnCancel);
 
+            btnPanel.Children.Add(btnOk);
+            btnPanel.Children.Add(btnCancel);
             stack.Children.Add(btnPanel);
             dialog.Content = stack;
 
-            Utilities.DwmHelper.EnableDarkModeTitleBar(dialog);
-
-            if (dialog.ShowDialog() == true && !string.IsNullOrEmpty(pwBox.Password))
-            {
-                return pwBox.Password;
-            }
-            return string.Empty;
+            return dialog.ShowDialog() == true ? pwBox.Password : string.Empty;
         }
     }
 }

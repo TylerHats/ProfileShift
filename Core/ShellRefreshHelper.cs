@@ -2,7 +2,6 @@ using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
-using System.Windows;
 using Microsoft.Win32;
 
 namespace ProfileShift.Core
@@ -18,7 +17,7 @@ namespace ProfileShift.Core
         [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
         private static extern IntPtr SendMessageTimeout(
             IntPtr hWnd, uint Msg, IntPtr wParam, string lParam,
-            uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+            uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
 
         private const int SHCNE_ASSOCCHANGED = 0x08000000;
         private const uint SHCNF_FLUSH = 0x1000;
@@ -31,15 +30,10 @@ namespace ProfileShift.Core
         private const uint WM_SETTINGCHANGE = 0x001A;
         private const uint SMTO_ABORTIFHUNG = 0x0002;
 
-        /// <summary>
-        /// Applies desktop wallpaper, notifies Windows shell of association/setting changes,
-        /// and restarts explorer.exe so taskbar pins, theme colors, and desktop icons update instantly.
-        /// </summary>
         public static void RefreshShell(string? wallpaperPath = null)
         {
             try
             {
-                // 1. Update Desktop Wallpaper if path provided or in registry
                 if (string.IsNullOrEmpty(wallpaperPath))
                 {
                     using var key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Desktop");
@@ -51,34 +45,57 @@ namespace ProfileShift.Core
                     SystemParametersInfo(SPI_SETDESKWALLPAPER, 0, wallpaperPath, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
                 }
 
-                // 2. Notify Shell of File Associations and System Setting changes
                 SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_FLUSH, IntPtr.Zero, IntPtr.Zero);
                 SendMessageTimeout(HWND_BROADCAST, WM_SETTINGCHANGE, IntPtr.Zero, "Environment", SMTO_ABORTIFHUNG, 2000, out _);
                 SendMessageTimeout(HWND_BROADCAST, WM_SETTINGCHANGE, IntPtr.Zero, "Policy", SMTO_ABORTIFHUNG, 2000, out _);
                 SendMessageTimeout(HWND_BROADCAST, WM_SETTINGCHANGE, IntPtr.Zero, "Personalize", SMTO_ABORTIFHUNG, 2000, out _);
 
-                // 3. Restart Explorer process to instantly apply taskbar pins and shell settings
-                RestartExplorer();
+                if (Environment.UserInteractive)
+                {
+                    RestartCurrentSessionExplorer();
+                }
             }
             catch { }
         }
 
-        private static void RestartExplorer()
+        private static void RestartCurrentSessionExplorer()
         {
             try
             {
+                int currentSessionId = Process.GetCurrentProcess().SessionId;
+                if (currentSessionId == 0)
+                    return; // Never restart explorer from Session 0
+
                 var processes = Process.GetProcessesByName("explorer");
                 foreach (var p in processes)
                 {
-                    try { p.Kill(); p.WaitForExit(3000); } catch { }
-                    p.Dispose();
+                    try
+                    {
+                        if (p.SessionId == currentSessionId)
+                        {
+                            p.Kill();
+                            p.WaitForExit(3000);
+                        }
+                    }
+                    catch { }
+                    finally
+                    {
+                        p.Dispose();
+                    }
                 }
 
-                // Give Windows a brief pause to restart Explorer automatically or start it
-                Thread.Sleep(500);
+                Thread.Sleep(600);
 
                 var remaining = Process.GetProcessesByName("explorer");
-                if (remaining.Length == 0)
+                bool activeInSession = false;
+                foreach (var r in remaining)
+                {
+                    if (r.SessionId == currentSessionId)
+                        activeInSession = true;
+                    r.Dispose();
+                }
+
+                if (!activeInSession)
                 {
                     Process.Start(new ProcessStartInfo
                     {
@@ -86,7 +103,6 @@ namespace ProfileShift.Core
                         UseShellExecute = true
                     });
                 }
-                foreach (var r in remaining) r.Dispose();
             }
             catch { }
         }

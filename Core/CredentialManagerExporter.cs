@@ -6,6 +6,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using ProfileShift.Models;
+using Windows.Security.Credentials;
 
 namespace ProfileShift.Core
 {
@@ -15,10 +16,7 @@ namespace ProfileShift.Core
 
         private const int CRED_TYPE_GENERIC = 1;
         private const int CRED_TYPE_DOMAIN_PASSWORD = 2;
-
-        private const int CRED_PERSIST_SESSION = 1;
         private const int CRED_PERSIST_LOCAL_MACHINE = 2;
-        private const int CRED_PERSIST_ENTERPRISE = 3;
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         private struct CREDENTIAL
@@ -52,13 +50,6 @@ namespace ProfileShift.Core
             ref CREDENTIAL credential,
             uint flags);
 
-        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern bool CredDeleteW(
-            string targetName,
-            uint type,
-            uint flags);
-
-        // Prefixes for system-internal credentials we should skip
         private static readonly string[] SkipPrefixes = new[]
         {
             "MicrosoftAccount:",
@@ -70,105 +61,116 @@ namespace ProfileShift.Core
             "Microsoft_WinInet_",
         };
 
-        /// <summary>
-        /// Exports all relevant Credential Manager entries for the current user
-        /// to a passphrase-encrypted JSON file in the backup directory.
-        /// </summary>
         public static int ExportCredentials(string backupDir, string passphrase, Action<string>? log = null)
         {
             string exportPath = Path.Combine(backupDir, "CredentialManager.dat");
             var credentials = new List<ExportedCredential>();
 
-            if (!CredEnumerateW(null, 0, out int count, out IntPtr credentialsPtr))
+            int rdpCount = 0, driveCount = 0, genericCount = 0, vaultCount = 0;
+
+            if (CredEnumerateW(null, 0, out int count, out IntPtr credentialsPtr))
+            {
+                try
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        IntPtr credPtr = Marshal.ReadIntPtr(credentialsPtr, i * IntPtr.Size);
+                        CREDENTIAL cred = Marshal.PtrToStructure<CREDENTIAL>(credPtr);
+
+                        if (cred.Type != CRED_TYPE_GENERIC && cred.Type != CRED_TYPE_DOMAIN_PASSWORD)
+                            continue;
+
+                        string target = cred.TargetName ?? string.Empty;
+                        if (ShouldSkipTarget(target)) continue;
+
+                        string blobBase64 = string.Empty;
+                        string passwordFallback = string.Empty;
+                        if (cred.CredentialBlobSize > 0 && cred.CredentialBlob != IntPtr.Zero)
+                        {
+                            byte[] blob = new byte[cred.CredentialBlobSize];
+                            try
+                            {
+                                Marshal.Copy(cred.CredentialBlob, blob, 0, blob.Length);
+                                // Store raw blob bytes losslessly (fixes UTF-8/binary generic tokens)
+                                blobBase64 = Convert.ToBase64String(blob);
+                            }
+                            finally
+                            {
+                                CryptographicOperations.ZeroMemory(blob);
+                            }
+                        }
+
+                        credentials.Add(new ExportedCredential
+                        {
+                            TargetName = target,
+                            UserName = cred.UserName ?? string.Empty,
+                            Password = passwordFallback,
+                            CredentialBlobBase64 = blobBase64,
+                            TargetAlias = cred.TargetAlias ?? string.Empty,
+                            Comment = cred.Comment ?? string.Empty,
+                            CredentialType = (int)cred.Type,
+                            Persistence = (int)cred.Persist,
+                            IsVaultCredential = false
+                        });
+
+                        if (target.StartsWith("TERMSRV/", StringComparison.OrdinalIgnoreCase))
+                            rdpCount++;
+                        else if (target.StartsWith(@"\\") || target.Contains(@"\"))
+                            driveCount++;
+                        else
+                            genericCount++;
+                    }
+                }
+                finally
+                {
+                    CredFree(credentialsPtr);
+                }
+            }
+            else
             {
                 int error = Marshal.GetLastWin32Error();
-                if (error == 1168) // ERROR_NOT_FOUND — no credentials stored
+                if (error != 1168) // ERROR_NOT_FOUND
                 {
-                    log?.Invoke("Credential Manager: No stored credentials found.");
-                    return 0;
+                    log?.Invoke($"[Warning] Credential Manager: CredEnumerateW failed with error {error}.");
                 }
-                log?.Invoke($"Credential Manager: CredEnumerateW failed with error {error}.");
+            }
+
+            // Enumerate Windows Vault items (vaultcli.dll)
+            try
+            {
+                var vaultCreds = ExportVaultItems();
+                if (vaultCreds.Count > 0)
+                {
+                    credentials.AddRange(vaultCreds);
+                    vaultCount = vaultCreds.Count;
+                }
+            }
+            catch (Exception ex)
+            {
+                log?.Invoke($"[Warning] Windows Vault enumeration skipped: {ex.Message}");
+            }
+
+            if (credentials.Count == 0)
+            {
+                log?.Invoke("Credential Manager & Vault: No exportable credentials found.");
                 return 0;
             }
 
+            string json = JsonSerializer.Serialize(credentials, new JsonSerializerOptions { WriteIndented = true });
+            byte[] jsonBytes = Encoding.UTF8.GetBytes(json);
             try
             {
-                int rdpCount = 0, driveCount = 0, genericCount = 0;
-
-                for (int i = 0; i < count; i++)
-                {
-                    IntPtr credPtr = Marshal.ReadIntPtr(credentialsPtr, i * IntPtr.Size);
-                    CREDENTIAL cred = Marshal.PtrToStructure<CREDENTIAL>(credPtr);
-
-                    // Only export Generic and Domain Password types
-                    if (cred.Type != CRED_TYPE_GENERIC && cred.Type != CRED_TYPE_DOMAIN_PASSWORD)
-                        continue;
-
-                    string target = cred.TargetName ?? string.Empty;
-
-                    // Skip system-internal credentials
-                    bool skip = false;
-                    foreach (var prefix in SkipPrefixes)
-                    {
-                        if (target.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                        {
-                            skip = true;
-                            break;
-                        }
-                    }
-                    if (skip) continue;
-
-                    // Extract the password blob
-                    string password = string.Empty;
-                    if (cred.CredentialBlobSize > 0 && cred.CredentialBlob != IntPtr.Zero)
-                    {
-                        byte[] blob = new byte[cred.CredentialBlobSize];
-                        Marshal.Copy(cred.CredentialBlob, blob, 0, blob.Length);
-                        password = Encoding.Unicode.GetString(blob);
-                    }
-
-                    credentials.Add(new ExportedCredential
-                    {
-                        TargetName = target,
-                        UserName = cred.UserName ?? string.Empty,
-                        Password = password,
-                        CredentialType = (int)cred.Type,
-                        Persistence = (int)cred.Persist
-                    });
-
-                    // Categorize for logging
-                    if (target.StartsWith("TERMSRV/", StringComparison.OrdinalIgnoreCase))
-                        rdpCount++;
-                    else if (target.StartsWith(@"\\") || target.Contains(@"\"))
-                        driveCount++;
-                    else
-                        genericCount++;
-                }
-
-                if (credentials.Count == 0)
-                {
-                    log?.Invoke("Credential Manager: No exportable credentials found (system credentials filtered).");
-                    return 0;
-                }
-
-                // Serialize to JSON, then encrypt with passphrase
-                string json = JsonSerializer.Serialize(credentials, new JsonSerializerOptions { WriteIndented = true });
-                byte[] jsonBytes = Encoding.UTF8.GetBytes(json);
                 PortableEncryption.EncryptToFile(jsonBytes, passphrase, exportPath);
-
-                log?.Invoke($"Credential Manager: Exported {credentials.Count} credentials ({rdpCount} RDP, {driveCount} network, {genericCount} generic).");
-                return credentials.Count;
             }
             finally
             {
-                CredFree(credentialsPtr);
+                CryptographicOperations.ZeroMemory(jsonBytes);
             }
+
+            log?.Invoke($"Credential Manager & Vault: Exported {credentials.Count} credentials ({rdpCount} RDP, {driveCount} network, {genericCount} generic, {vaultCount} vault).");
+            return credentials.Count;
         }
 
-        /// <summary>
-        /// Imports credentials from a passphrase-encrypted export file back into
-        /// the current user's Credential Manager via CredWriteW.
-        /// </summary>
         public static int ImportCredentials(string stagingDir, string passphrase, Action<string>? log = null)
         {
             string importPath = Path.Combine(stagingDir, "CredentialManager.dat");
@@ -178,9 +180,10 @@ namespace ProfileShift.Core
                 return 0;
             }
 
+            byte[]? jsonBytes = null;
             try
             {
-                byte[] jsonBytes = PortableEncryption.DecryptFromFile(importPath, passphrase);
+                jsonBytes = PortableEncryption.DecryptFromFile(importPath, passphrase);
                 string json = Encoding.UTF8.GetString(jsonBytes);
 
                 var credentials = JsonSerializer.Deserialize<List<ExportedCredential>>(json);
@@ -195,7 +198,11 @@ namespace ProfileShift.Core
 
                 foreach (var cred in credentials)
                 {
-                    if (WriteCredential(cred))
+                    bool ok = cred.IsVaultCredential
+                        ? WriteVaultCredential(cred)
+                        : WriteCredential(cred);
+
+                    if (ok)
                     {
                         imported++;
                         log?.Invoke($"  Restored: {cred.TargetName} ({cred.UserName})");
@@ -203,105 +210,223 @@ namespace ProfileShift.Core
                     else
                     {
                         failed++;
-                        log?.Invoke($"  Failed to restore: {cred.TargetName} (error {Marshal.GetLastWin32Error()})");
+                        log?.Invoke($"[Warning]   Failed to restore: {cred.TargetName} (error {Marshal.GetLastWin32Error()})");
                     }
                 }
 
-                log?.Invoke($"Credential Manager: Imported {imported} credentials ({failed} failed).");
+                log?.Invoke($"Credential Manager & Vault: Imported {imported} credentials ({failed} failed).");
                 return imported;
             }
             catch (CryptographicException)
             {
-                log?.Invoke("Credential Manager: Incorrect passphrase — cannot decrypt credential file. Skipping.");
+                log?.Invoke("[Error] Credential Manager: Incorrect passphrase — cannot decrypt credential file. Skipping.");
                 return 0;
             }
             catch (Exception ex)
             {
-                log?.Invoke($"Credential Manager: Import error — {ex.Message}");
+                log?.Invoke($"[Error] Credential Manager: Import error — {ex.Message}");
                 return 0;
+            }
+            finally
+            {
+                if (jsonBytes != null) CryptographicOperations.ZeroMemory(jsonBytes);
             }
         }
 
         private static bool WriteCredential(ExportedCredential exportedCred)
         {
-            byte[] passwordBytes = Encoding.Unicode.GetBytes(exportedCred.Password);
-            IntPtr passwordPtr = Marshal.AllocHGlobal(passwordBytes.Length);
+            byte[] passwordBytes;
+            if (!string.IsNullOrEmpty(exportedCred.CredentialBlobBase64))
+            {
+                passwordBytes = Convert.FromBase64String(exportedCred.CredentialBlobBase64);
+            }
+            else if (!string.IsNullOrEmpty(exportedCred.Password))
+            {
+                passwordBytes = Encoding.Unicode.GetBytes(exportedCred.Password);
+            }
+            else
+            {
+                passwordBytes = Array.Empty<byte>();
+            }
+
+            IntPtr passwordPtr = passwordBytes.Length > 0 ? Marshal.AllocHGlobal(passwordBytes.Length) : IntPtr.Zero;
 
             try
             {
-                Marshal.Copy(passwordBytes, 0, passwordPtr, passwordBytes.Length);
+                if (passwordBytes.Length > 0)
+                {
+                    Marshal.Copy(passwordBytes, 0, passwordPtr, passwordBytes.Length);
+                }
 
                 var cred = new CREDENTIAL
                 {
                     Flags = 0,
-                    Type = (uint)exportedCred.CredentialType,
+                    Type = (uint)(exportedCred.CredentialType > 0 ? exportedCred.CredentialType : CRED_TYPE_GENERIC),
                     TargetName = exportedCred.TargetName,
                     UserName = exportedCred.UserName,
                     CredentialBlobSize = (uint)passwordBytes.Length,
                     CredentialBlob = passwordPtr,
                     Persist = exportedCred.Persistence > 0 ? (uint)exportedCred.Persistence : (uint)CRED_PERSIST_LOCAL_MACHINE,
-                    Comment = "Restored by ProfileShift",
+                    Comment = string.IsNullOrEmpty(exportedCred.Comment) ? "Restored by ProfileShift" : exportedCred.Comment,
                     AttributeCount = 0,
                     Attributes = IntPtr.Zero,
-                    TargetAlias = null!
+                    TargetAlias = string.IsNullOrEmpty(exportedCred.TargetAlias) ? null! : exportedCred.TargetAlias
                 };
 
                 return CredWriteW(ref cred, 0);
             }
             finally
             {
-                Marshal.FreeHGlobal(passwordPtr);
+                CryptographicOperations.ZeroMemory(passwordBytes);
+                if (passwordPtr != IntPtr.Zero)
+                {
+                    byte[] zero = new byte[passwordBytes.Length];
+                    Marshal.Copy(zero, 0, passwordPtr, zero.Length);
+                    Marshal.FreeHGlobal(passwordPtr);
+                }
             }
         }
 
-        /// <summary>
-        /// Returns a summary of what's currently in the user's Credential Manager
-        /// (for UI display, not export — does not include password data).
-        /// </summary>
-        public static (int rdp, int network, int generic) GetCredentialSummary()
+        private static List<ExportedCredential> ExportVaultItems()
         {
-            if (!CredEnumerateW(null, 0, out int count, out IntPtr credentialsPtr))
-                return (0, 0, 0);
+            var results = new List<ExportedCredential>();
 
             try
             {
-                int rdp = 0, network = 0, generic = 0;
-
-                for (int i = 0; i < count; i++)
+                var vault = new PasswordVault();
+                IReadOnlyList<PasswordCredential> items;
+                try
                 {
-                    IntPtr credPtr = Marshal.ReadIntPtr(credentialsPtr, i * IntPtr.Size);
-                    CREDENTIAL cred = Marshal.PtrToStructure<CREDENTIAL>(credPtr);
-
-                    if (cred.Type != CRED_TYPE_GENERIC && cred.Type != CRED_TYPE_DOMAIN_PASSWORD)
-                        continue;
-
-                    string target = cred.TargetName ?? string.Empty;
-
-                    bool skip = false;
-                    foreach (var prefix in SkipPrefixes)
-                    {
-                        if (target.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                        {
-                            skip = true;
-                            break;
-                        }
-                    }
-                    if (skip) continue;
-
-                    if (target.StartsWith("TERMSRV/", StringComparison.OrdinalIgnoreCase))
-                        rdp++;
-                    else if (target.StartsWith(@"\\") || target.Contains(@"\"))
-                        network++;
-                    else
-                        generic++;
+                    items = vault.RetrieveAll();
+                }
+                catch (COMException)
+                {
+                    return results;
                 }
 
-                return (rdp, network, generic);
+                foreach (var item in items)
+                {
+                    try
+                    {
+                        item.RetrievePassword();
+                        string resource = item.Resource ?? string.Empty;
+                        if (string.IsNullOrEmpty(resource) || ShouldSkipTarget(resource))
+                            continue;
+
+                        byte[] pwBytes = Encoding.Unicode.GetBytes(item.Password ?? string.Empty);
+                        try
+                        {
+                            results.Add(new ExportedCredential
+                            {
+                                TargetName = resource,
+                                VaultResource = resource,
+                                UserName = item.UserName ?? string.Empty,
+                                CredentialBlobBase64 = pwBytes.Length > 0 ? Convert.ToBase64String(pwBytes) : string.Empty,
+                                IsVaultCredential = true,
+                                CredentialType = CRED_TYPE_GENERIC,
+                                Persistence = CRED_PERSIST_LOCAL_MACHINE
+                            });
+                        }
+                        finally
+                        {
+                            CryptographicOperations.ZeroMemory(pwBytes);
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+
+            return results;
+        }
+
+        private static bool WriteVaultCredential(ExportedCredential exportedCred)
+        {
+            byte[] secretBytes = !string.IsNullOrEmpty(exportedCred.CredentialBlobBase64)
+                ? Convert.FromBase64String(exportedCred.CredentialBlobBase64)
+                : Encoding.Unicode.GetBytes(exportedCred.Password ?? string.Empty);
+
+            try
+            {
+                string resource = string.IsNullOrEmpty(exportedCred.VaultResource) ? exportedCred.TargetName : exportedCred.VaultResource;
+                string userName = exportedCred.UserName ?? string.Empty;
+                string secretText = Encoding.Unicode.GetString(secretBytes);
+
+                if (!string.IsNullOrWhiteSpace(resource) && !string.IsNullOrWhiteSpace(userName))
+                {
+                    try
+                    {
+                        var vault = new PasswordVault();
+                        vault.Add(new PasswordCredential(resource, userName, secretText));
+                        return true;
+                    }
+                    catch { }
+                }
             }
             finally
             {
-                CredFree(credentialsPtr);
+                CryptographicOperations.ZeroMemory(secretBytes);
             }
+
+            // Fall back to Win32 Credential Manager if PasswordVault rejects an unusual entry
+            return WriteCredential(exportedCred);
+        }
+
+        public static (int rdp, int network, int generic, int vault) GetCredentialSummary()
+        {
+            int rdp = 0, network = 0, generic = 0, vault = 0;
+
+            if (CredEnumerateW(null, 0, out int count, out IntPtr credentialsPtr))
+            {
+                try
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        IntPtr credPtr = Marshal.ReadIntPtr(credentialsPtr, i * IntPtr.Size);
+                        CREDENTIAL cred = Marshal.PtrToStructure<CREDENTIAL>(credPtr);
+
+                        if (cred.Type != CRED_TYPE_GENERIC && cred.Type != CRED_TYPE_DOMAIN_PASSWORD)
+                            continue;
+
+                        string target = cred.TargetName ?? string.Empty;
+                        if (ShouldSkipTarget(target)) continue;
+
+                        if (target.StartsWith("TERMSRV/", StringComparison.OrdinalIgnoreCase))
+                            rdp++;
+                        else if (target.StartsWith(@"\\") || target.Contains(@"\"))
+                            network++;
+                        else
+                            generic++;
+                    }
+                }
+                finally
+                {
+                    CredFree(credentialsPtr);
+                }
+            }
+
+            try
+            {
+                var vaultCreds = new PasswordVault().RetrieveAll();
+                foreach (var vc in vaultCreds)
+                {
+                    if (!string.IsNullOrWhiteSpace(vc.Resource) && !ShouldSkipTarget(vc.Resource))
+                        vault++;
+                }
+            }
+            catch { }
+
+            return (rdp, network, generic, vault);
+        }
+
+        private static bool ShouldSkipTarget(string target)
+        {
+            foreach (var prefix in SkipPrefixes)
+            {
+                if (target.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
         }
     }
 }

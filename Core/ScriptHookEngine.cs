@@ -1,67 +1,66 @@
 using System;
-using System.Diagnostics;
 using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace ProfileShift.Core
 {
     public static class ScriptHookEngine
     {
-        public static bool RunScriptHook(string scriptPath, out string outputLog)
+        public static async Task<(bool Success, string OutputLog)> RunScriptHookAsync(
+            string scriptPath,
+            CancellationToken cancellationToken = default)
         {
-            outputLog = string.Empty;
             if (string.IsNullOrWhiteSpace(scriptPath) || !File.Exists(scriptPath))
             {
-                outputLog = "Script file not found: " + scriptPath;
-                return false;
+                return (false, "Script file not found: " + scriptPath);
             }
 
             try
             {
                 string ext = Path.GetExtension(scriptPath).ToLowerInvariant();
-                ProcessStartInfo psi;
+                ProcessResult res;
 
                 if (ext == ".ps1")
                 {
-                    psi = new ProcessStartInfo
-                    {
-                        FileName = "powershell.exe",
-                        Arguments = $"-ExecutionPolicy Bypass -NoProfile -File \"{scriptPath}\"",
-                        CreateNoWindow = true,
-                        UseShellExecute = false,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true
-                    };
+                    res = await ProcessRunner.RunAsync(
+                        "powershell.exe",
+                        new[] { "-ExecutionPolicy", "Bypass", "-NoProfile", "-NonInteractive", "-File", scriptPath },
+                        timeout: TimeSpan.FromMinutes(2),
+                        cancellationToken: cancellationToken).ConfigureAwait(false);
+                }
+                else if (ext == ".bat" || ext == ".cmd")
+                {
+                    res = await ProcessRunner.RunAsync(
+                        "cmd.exe",
+                        new[] { "/c", scriptPath },
+                        timeout: TimeSpan.FromMinutes(2),
+                        cancellationToken: cancellationToken).ConfigureAwait(false);
                 }
                 else
                 {
-                    psi = new ProcessStartInfo
-                    {
-                        FileName = "cmd.exe",
-                        Arguments = $"/c \"{scriptPath}\"",
-                        CreateNoWindow = true,
-                        UseShellExecute = false,
-                        RedirectStandardOutput = true,
-                        RedirectStandardError = true
-                    };
+                    return (false, $"Unsupported script extension '{ext}'. Only .ps1, .bat, and .cmd hooks are supported.");
                 }
 
-                using var p = Process.Start(psi);
-                if (p != null)
-                {
-                    string stdout = p.StandardOutput.ReadToEnd();
-                    string stderr = p.StandardError.ReadToEnd();
-                    p.WaitForExit(30000); // 30 sec timeout
+                string combined = res.StdOut.TrimEnd();
+                if (!string.IsNullOrWhiteSpace(res.StdErr))
+                    combined += (combined.Length > 0 ? "\nSTDERR: " : "STDERR: ") + res.StdErr.TrimEnd();
+                if (res.TimedOut)
+                    combined += "\nScript timed out after 2 minutes.";
 
-                    outputLog = stdout + (string.IsNullOrWhiteSpace(stderr) ? "" : "\nSTDERR: " + stderr);
-                    return p.ExitCode == 0;
-                }
+                return (res.ExitCode == 0 && !res.TimedOut, combined);
             }
             catch (Exception ex)
             {
-                outputLog = "Script execution error: " + ex.Message;
+                return (false, "Script execution error: " + ex.Message);
             }
+        }
 
-            return false;
+        public static bool RunScriptHook(string scriptPath, out string outputLog)
+        {
+            var (ok, log) = Task.Run(() => RunScriptHookAsync(scriptPath)).GetAwaiter().GetResult();
+            outputLog = log;
+            return ok;
         }
     }
 }

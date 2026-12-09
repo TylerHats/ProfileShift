@@ -2,7 +2,8 @@
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net8.0-windows</TargetFramework>
+    <TargetFramework>net8.0-windows10.0.19041.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.17763.0</SupportedOSPlatformVersion>
     <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -15,7 +16,25 @@
     <AssemblyName>ProfileShift</AssemblyName>
     <RootNamespace>ProfileShift</RootNamespace>
     <ApplicationIcon>ProfileShiftIcon.ico</ApplicationIcon>
-    <Version>1.4.0</Version>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <AssemblyTitle>Hat's ProfileShift</AssemblyTitle>
+    <Title>Hat's ProfileShift</Title>
+    <Product>Hat's ProfileShift</Product>
+    <Company>TylerHats</Company>
+    <Authors>TylerHats</Authors>
+    <Description>Portable Windows User Profile Migration Utility</Description>
+    <Copyright>Copyright © 2026 TylerHats</Copyright>
+    <NeutralLanguage>en-US</NeutralLanguage>
+    <RepositoryUrl>https://github.com/TylerHats/ProfileShift</RepositoryUrl>
+    <Version>1.5.0</Version>
+    <AssemblyVersion>1.5.0.0</AssemblyVersion>
+    <FileVersion>1.5.0.0</FileVersion>
+    <Deterministic>true</Deterministic>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(Configuration)'=='Release'">
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
   </PropertyGroup>
 
   <ItemGroup>

@@ -4,9 +4,9 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Windows;
 using ProfileShift.Core;
-using ProfileShift.Models;
 using ProfileShift.Utilities;
 
 namespace ProfileShift.UI.Views
@@ -16,7 +16,8 @@ namespace ProfileShift.UI.Views
         UserRoot,
         C_RootGroup,
         TopLevelFolder,
-        SubFolder
+        SubFolder,
+        Placeholder
     }
 
     public class FolderNode : INotifyPropertyChanged
@@ -28,6 +29,9 @@ namespace ProfileShift.UI.Views
         private string _displayIcon = "📁";
         private FolderNodeType _nodeType = FolderNodeType.SubFolder;
         private string _ownerUsername = string.Empty;
+
+        public bool ChildrenLoaded { get; set; } = false;
+        public Func<FolderNode, Task>? ExpandLoader { get; set; }
 
         public FolderNode? Parent { get; set; }
         public ObservableCollection<FolderNode> Children { get; set; } = new ObservableCollection<FolderNode>();
@@ -65,7 +69,18 @@ namespace ProfileShift.UI.Views
         public bool IsExpanded
         {
             get => _isExpanded;
-            set { _isExpanded = value; OnPropertyChanged(nameof(IsExpanded)); }
+            set
+            {
+                if (_isExpanded != value)
+                {
+                    _isExpanded = value;
+                    OnPropertyChanged(nameof(IsExpanded));
+                    if (_isExpanded && !ChildrenLoaded && ExpandLoader != null)
+                    {
+                        _ = ExpandLoader(this);
+                    }
+                }
+            }
         }
 
         public bool? IsChecked
@@ -85,6 +100,7 @@ namespace ProfileShift.UI.Views
             {
                 foreach (var child in Children)
                 {
+                    if (child.NodeType == FolderNodeType.Placeholder) continue;
                     child.SetIsChecked(_isChecked, true, false);
                 }
             }
@@ -97,21 +113,18 @@ namespace ProfileShift.UI.Views
 
         public void VerifyCheckState()
         {
-            if (Children.Count == 0) return;
+            var realChildren = Children.Where(c => c.NodeType != FolderNodeType.Placeholder).ToList();
+            if (realChildren.Count == 0) return;
 
             bool allTrue = true;
             bool allFalse = true;
 
-            foreach (var child in Children)
+            foreach (var child in realChildren)
             {
                 if (child.IsChecked == true)
-                {
                     allFalse = false;
-                }
                 else if (child.IsChecked == false)
-                {
                     allTrue = false;
-                }
                 else
                 {
                     allTrue = false;
@@ -120,11 +133,7 @@ namespace ProfileShift.UI.Views
                 }
             }
 
-            bool? newState;
-            if (allTrue) newState = true;
-            else if (allFalse) newState = false;
-            else newState = null; // Indeterminate
-
+            bool? newState = allTrue ? true : (allFalse ? false : (bool?)null);
             if (_isChecked != newState)
             {
                 _isChecked = newState;
@@ -139,14 +148,16 @@ namespace ProfileShift.UI.Views
 
     public partial class FolderPickerModal : Window
     {
-        public Dictionary<string, List<string>> UserFoldersMap { get; private set; } = new Dictionary<string, List<string>>();
-        public Dictionary<string, List<string>> UserExcludedFoldersMap { get; private set; } = new Dictionary<string, List<string>>();
+        public Dictionary<string, List<string>> UserFoldersMap { get; private set; } = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, List<string>> UserExcludedFoldersMap { get; private set; } = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
         public List<string> SelectedRootFolders { get; private set; } = new List<string>();
         public List<string> ExcludedRootFolders { get; private set; } = new List<string>();
-
         public List<string> SelectedFolderPaths { get; private set; } = new List<string>();
 
-        private ObservableCollection<FolderNode> _rootNodes = new ObservableCollection<FolderNode>();
+        private readonly ObservableCollection<FolderNode> _rootNodes = new ObservableCollection<FolderNode>();
+        private readonly string? _destinationFolder;
+        private readonly Dictionary<string, List<string>>? _initialUserExcluded;
+        private readonly List<string>? _initialRootExcluded;
 
         public FolderPickerModal(
             List<UserProfile> selectedUsers,
@@ -154,26 +165,26 @@ namespace ProfileShift.UI.Views
             Dictionary<string, List<string>>? currentCustomUserFolders = null,
             Dictionary<string, List<string>>? currentCustomUserExcludedFolders = null,
             List<string>? currentCustomRootFolders = null,
-            List<string>? currentCustomExcludedRootFolders = null)
+            List<string>? currentCustomExcludedRootFolders = null,
+            string? destinationFolder = null)
         {
             InitializeComponent();
-            Loaded += FolderPickerModal_Loaded;
-            BuildTree(selectedUsers, includeRootData, currentCustomUserFolders, currentCustomUserExcludedFolders, currentCustomRootFolders, currentCustomExcludedRootFolders);
+            _destinationFolder = destinationFolder;
+            _initialUserExcluded = currentCustomUserExcludedFolders;
+            _initialRootExcluded = currentCustomExcludedRootFolders;
+
+            SourceInitialized += (_, _) => DwmHelper.EnableDarkModeTitleBar(this);
+            Loaded += async (_, _) => await BuildTreeAsync(selectedUsers, includeRootData, currentCustomUserFolders, currentCustomUserExcludedFolders, currentCustomRootFolders, currentCustomExcludedRootFolders);
         }
 
         public FolderPickerModal(List<string> initialFolderPaths)
         {
             InitializeComponent();
-            Loaded += FolderPickerModal_Loaded;
+            SourceInitialized += (_, _) => DwmHelper.EnableDarkModeTitleBar(this);
             BuildTreeFromPaths(initialFolderPaths);
         }
 
-        private void FolderPickerModal_Loaded(object sender, RoutedEventArgs e)
-        {
-            DwmHelper.EnableDarkModeTitleBar(this);
-        }
-
-        private void BuildTree(
+        private async Task BuildTreeAsync(
             List<UserProfile> selectedUsers,
             bool includeRootData,
             Dictionary<string, List<string>>? currentCustomUserFolders,
@@ -183,97 +194,81 @@ namespace ProfileShift.UI.Views
         {
             _rootNodes.Clear();
 
-            foreach (var user in selectedUsers)
+            var builtRoots = await Task.Run(() =>
             {
-                if (!user.IsSelected) continue;
+                var list = new List<FolderNode>();
 
-                var userNode = new FolderNode
+                foreach (var user in selectedUsers)
                 {
-                    Name = $"User: {user.Username}",
-                    FullPath = user.ProfilePath,
-                    DisplayIcon = "👤",
-                    NodeType = FolderNodeType.UserRoot,
-                    OwnerUsername = user.Username,
-                    IsExpanded = true
-                };
+                    if (!user.IsSelected) continue;
 
-                var standardFolders = FolderScanner.GetUserSelectableFolders(user.ProfilePath);
-                var customFoldersForUser = currentCustomUserFolders != null && currentCustomUserFolders.TryGetValue(user.Username, out var cf) ? cf : null;
-                var customExcludedForUser = currentCustomUserExcludedFolders != null && currentCustomUserExcludedFolders.TryGetValue(user.Username, out var ce) ? ce : null;
-
-                foreach (var folderPath in standardFolders)
-                {
-                    if (Directory.Exists(folderPath))
+                    var userNode = new FolderNode
                     {
-                        var folderNode = CreateFolderHierarchy(folderPath, user.Username, FolderNodeType.TopLevelFolder, 0, 2);
-                        folderNode.Parent = userNode;
-
-                        if (customFoldersForUser != null)
-                        {
-                            bool isIncluded = customFoldersForUser.Contains(folderPath, StringComparer.OrdinalIgnoreCase);
-                            if (!isIncluded)
-                            {
-                                folderNode.SetIsChecked(false, true, false);
-                            }
-                        }
-
-                        if (customExcludedForUser != null && customExcludedForUser.Count > 0)
-                        {
-                            ApplySubfolderExclusions(folderNode, customExcludedForUser);
-                        }
-
-                        userNode.Children.Add(folderNode);
-                    }
-                }
-
-                userNode.VerifyCheckState();
-                _rootNodes.Add(userNode);
-            }
-
-            if (includeRootData)
-            {
-                var rootFolders = FolderScanner.GetRootDriveFolders();
-                if (rootFolders.Count > 0)
-                {
-                    var rootGroupNode = new FolderNode
-                    {
-                        Name = "C:\\ Root Folders",
-                        FullPath = @"C:\",
-                        DisplayIcon = "💾",
-                        NodeType = FolderNodeType.C_RootGroup,
+                        Name = $"User: {user.Username}",
+                        FullPath = user.ProfilePath,
+                        DisplayIcon = "👤",
+                        NodeType = FolderNodeType.UserRoot,
+                        OwnerUsername = user.Username,
+                        ChildrenLoaded = true,
                         IsExpanded = true
                     };
 
-                    foreach (var rf in rootFolders)
+                    var standardFolders = FolderScanner.GetUserSelectableFolders(user.ProfilePath);
+                    var customFoldersForUser = TryGetListCaseInsensitive(currentCustomUserFolders, user.Username);
+                    var customExcludedForUser = TryGetListCaseInsensitive(currentCustomUserExcludedFolders, user.Username);
+
+                    foreach (var folderPath in standardFolders)
                     {
-                        if (Directory.Exists(rf))
-                        {
-                            var rfNode = CreateFolderHierarchy(rf, string.Empty, FolderNodeType.TopLevelFolder, 0, 1);
-                            rfNode.Parent = rootGroupNode;
+                        if (!Directory.Exists(folderPath)) continue;
 
-                            if (currentCustomRootFolders != null)
-                            {
-                                bool isIncluded = currentCustomRootFolders.Contains(rf, StringComparer.OrdinalIgnoreCase);
-                                if (!isIncluded)
-                                {
-                                    rfNode.SetIsChecked(false, true, false);
-                                }
-                            }
-
-                            if (currentCustomExcludedRootFolders != null && currentCustomExcludedRootFolders.Count > 0)
-                            {
-                                ApplySubfolderExclusions(rfNode, currentCustomExcludedRootFolders);
-                            }
-
-                            rootGroupNode.Children.Add(rfNode);
-                        }
+                        bool topIncluded = customFoldersForUser == null || customFoldersForUser.Contains(folderPath, StringComparer.OrdinalIgnoreCase);
+                        var folderNode = CreateLazyFolderNode(folderPath, user.Username, FolderNodeType.TopLevelFolder, topIncluded, customExcludedForUser);
+                        folderNode.Parent = userNode;
+                        // Pre-populate immediate subfolders asynchronously during build
+                        PopulateDirectSubfoldersSync(folderNode, customExcludedForUser);
+                        userNode.Children.Add(folderNode);
                     }
 
-                    rootGroupNode.VerifyCheckState();
-                    _rootNodes.Add(rootGroupNode);
+                    userNode.VerifyCheckState();
+                    list.Add(userNode);
                 }
-            }
 
+                if (includeRootData)
+                {
+                    var rootFolders = FolderScanner.GetRootDriveFolders(_destinationFolder);
+                    if (rootFolders.Count > 0)
+                    {
+                        string sysDrive = Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\";
+                        var rootGroupNode = new FolderNode
+                        {
+                            Name = $"{sysDrive.TrimEnd('\\')} Root Folders",
+                            FullPath = sysDrive,
+                            DisplayIcon = "💾",
+                            NodeType = FolderNodeType.C_RootGroup,
+                            ChildrenLoaded = true,
+                            IsExpanded = true
+                        };
+
+                        foreach (var rf in rootFolders)
+                        {
+                            if (!Directory.Exists(rf)) continue;
+
+                            bool rfIncluded = currentCustomRootFolders == null || currentCustomRootFolders.Contains(rf, StringComparer.OrdinalIgnoreCase);
+                            var rfNode = CreateLazyFolderNode(rf, string.Empty, FolderNodeType.TopLevelFolder, rfIncluded, currentCustomExcludedRootFolders);
+                            rfNode.Parent = rootGroupNode;
+                            PopulateDirectSubfoldersSync(rfNode, currentCustomExcludedRootFolders);
+                            rootGroupNode.Children.Add(rfNode);
+                        }
+
+                        rootGroupNode.VerifyCheckState();
+                        list.Add(rootGroupNode);
+                    }
+                }
+
+                return list;
+            });
+
+            foreach (var r in builtRoots) _rootNodes.Add(r);
             TvFolders.ItemsSource = _rootNodes;
         }
 
@@ -284,17 +279,26 @@ namespace ProfileShift.UI.Views
             {
                 if (Directory.Exists(path))
                 {
-                    var node = CreateFolderHierarchy(path, string.Empty, FolderNodeType.TopLevelFolder, 0, 1);
+                    var node = CreateLazyFolderNode(path, string.Empty, FolderNodeType.TopLevelFolder, true, null);
+                    PopulateDirectSubfoldersSync(node, null);
                     _rootNodes.Add(node);
                 }
             }
             TvFolders.ItemsSource = _rootNodes;
         }
 
-        private FolderNode CreateFolderHierarchy(string path, string username, FolderNodeType nodeType, int currentDepth, int maxDepth)
+        private FolderNode CreateLazyFolderNode(
+            string path,
+            string username,
+            FolderNodeType nodeType,
+            bool initialChecked,
+            List<string>? excludedPaths)
         {
             string displayName = Path.GetFileName(path);
             if (string.IsNullOrEmpty(displayName)) displayName = path;
+
+            bool isExplicitlyExcluded = excludedPaths != null && excludedPaths.Contains(path, StringComparer.OrdinalIgnoreCase);
+            bool effectiveChecked = initialChecked && !isExplicitlyExcluded;
 
             var node = new FolderNode
             {
@@ -303,79 +307,163 @@ namespace ProfileShift.UI.Views
                 DisplayIcon = "📁",
                 NodeType = nodeType,
                 OwnerUsername = username,
-                IsExpanded = currentDepth < 1
+                ExpandLoader = LoadChildrenAsync
             };
+            node.SetIsChecked(effectiveChecked, false, false);
 
-            if (currentDepth < maxDepth)
+            // If a descendant path is explicitly excluded, check if any excluded path sits inside this directory
+            if (effectiveChecked && HasDescendantExclusion(path, excludedPaths))
             {
-                try
+                node.SetIsChecked(null, false, false);
+            }
+
+            if (HasAnyValidSubdirectory(path))
+            {
+                node.Children.Add(new FolderNode
                 {
-                    var subDirs = Directory.GetDirectories(path);
-                    foreach (var sub in subDirs)
-                    {
-                        try
-                        {
-                            var di = new DirectoryInfo(sub);
-                            if ((di.Attributes & FileAttributes.ReparsePoint) != 0) continue;
-                        }
-                        catch { }
-
-                        string subName = Path.GetFileName(sub);
-                        if (ExclusionFilter.ShouldExcludeDirectory(sub)) continue;
-
-                        var childNode = CreateFolderHierarchy(sub, username, FolderNodeType.SubFolder, currentDepth + 1, maxDepth);
-                        childNode.Parent = node;
-                        node.Children.Add(childNode);
-                    }
-                }
-                catch { }
+                    Name = "Loading...",
+                    DisplayIcon = "⏳",
+                    NodeType = FolderNodeType.Placeholder,
+                    Parent = node
+                });
+            }
+            else
+            {
+                node.ChildrenLoaded = true;
             }
 
             return node;
         }
 
-        private void ApplySubfolderExclusions(FolderNode node, List<string> excludedPaths)
+        private async Task LoadChildrenAsync(FolderNode parentNode)
         {
-            if (excludedPaths.Contains(node.FullPath, StringComparer.OrdinalIgnoreCase))
-            {
-                node.SetIsChecked(false, true, false);
-                return;
-            }
+            if (parentNode.ChildrenLoaded) return;
+            parentNode.ChildrenLoaded = true;
 
-            foreach (var child in node.Children)
+            var excludedList = string.IsNullOrEmpty(parentNode.OwnerUsername)
+                ? _initialRootExcluded
+                : TryGetListCaseInsensitive(_initialUserExcluded, parentNode.OwnerUsername);
+
+            await Task.Run(() =>
             {
-                ApplySubfolderExclusions(child, excludedPaths);
+                var children = BuildDirectSubfolderNodes(parentNode, excludedList);
+                Dispatcher.Invoke(() =>
+                {
+                    parentNode.Children.Clear();
+                    foreach (var child in children)
+                        parentNode.Children.Add(child);
+                    parentNode.VerifyCheckState();
+                });
+            });
+        }
+
+        private void PopulateDirectSubfoldersSync(FolderNode parentNode, List<string>? excludedPaths)
+        {
+            parentNode.ChildrenLoaded = true;
+            var children = BuildDirectSubfolderNodes(parentNode, excludedPaths);
+            parentNode.Children.Clear();
+            foreach (var child in children)
+                parentNode.Children.Add(child);
+            parentNode.VerifyCheckState();
+        }
+
+        private List<FolderNode> BuildDirectSubfolderNodes(FolderNode parentNode, List<string>? excludedPaths)
+        {
+            var result = new List<FolderNode>();
+            try
+            {
+                var opts = new EnumerationOptions { IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint };
+                foreach (var sub in Directory.EnumerateDirectories(parentNode.FullPath, "*", opts).OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
+                {
+                    if (ExclusionFilter.ShouldExcludeDirectory(sub)) continue;
+                    if (!string.IsNullOrWhiteSpace(_destinationFolder) && ExclusionFilter.IsSameOrSubdirectory(sub, _destinationFolder)) continue;
+
+                    bool parentChecked = parentNode.IsChecked != false;
+                    var childNode = CreateLazyFolderNode(sub, parentNode.OwnerUsername, FolderNodeType.SubFolder, parentChecked, excludedPaths);
+                    childNode.Parent = parentNode;
+                    result.Add(childNode);
+                }
             }
-            node.VerifyCheckState();
+            catch { }
+            return result;
+        }
+
+        private bool HasAnyValidSubdirectory(string path)
+        {
+            try
+            {
+                var opts = new EnumerationOptions { IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint };
+                return Directory.EnumerateDirectories(path, "*", opts)
+                    .Any(sub => !ExclusionFilter.ShouldExcludeDirectory(sub));
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool HasDescendantExclusion(string parentPath, List<string>? excludedPaths)
+        {
+            if (excludedPaths == null || excludedPaths.Count == 0) return false;
+            foreach (var excl in excludedPaths)
+            {
+                if (!string.Equals(parentPath, excl, StringComparison.OrdinalIgnoreCase) &&
+                    ExclusionFilter.IsSameOrSubdirectory(parentPath, excl))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static List<string>? TryGetListCaseInsensitive(Dictionary<string, List<string>>? dict, string key)
+        {
+            if (dict == null) return null;
+            if (dict.TryGetValue(key, out var list)) return list;
+            foreach (var kvp in dict)
+            {
+                if (string.Equals(kvp.Key, key, StringComparison.OrdinalIgnoreCase))
+                    return kvp.Value;
+            }
+            return null;
         }
 
         private void BtnSelectAll_Click(object sender, RoutedEventArgs e)
         {
             foreach (var root in _rootNodes)
-            {
                 root.SetIsChecked(true, true, false);
-            }
         }
 
         private void BtnDeselectAll_Click(object sender, RoutedEventArgs e)
         {
             foreach (var root in _rootNodes)
-            {
                 root.SetIsChecked(false, true, false);
+        }
+
+        private async void BtnExpandAll_Click(object sender, RoutedEventArgs e)
+        {
+            foreach (var root in _rootNodes)
+            {
+                await ExpandNodeShallowAsync(root);
             }
         }
 
-        private void BtnExpandAll_Click(object sender, RoutedEventArgs e)
+        private async Task ExpandNodeShallowAsync(FolderNode node)
         {
-            ExpandAllNodes(_rootNodes, true);
-        }
-
-        private void ExpandAllNodes(IEnumerable<FolderNode> nodes, bool expand)
-        {
-            foreach (var node in nodes)
+            if (node.NodeType == FolderNodeType.Placeholder) return;
+            node.IsExpanded = true;
+            if (!node.ChildrenLoaded && node.ExpandLoader != null)
             {
-                node.IsExpanded = expand;
-                ExpandAllNodes(node.Children, expand);
+                await node.ExpandLoader(node);
+            }
+            foreach (var child in node.Children.ToList())
+            {
+                if (child.NodeType == FolderNodeType.TopLevelFolder)
+                {
+                    child.IsExpanded = true;
+                    if (!child.ChildrenLoaded && child.ExpandLoader != null)
+                        await child.ExpandLoader(child);
+                }
             }
         }
 
@@ -394,6 +482,7 @@ namespace ProfileShift.UI.Views
                     string username = rootNode.OwnerUsername;
                     var includedFolders = new List<string>();
                     var excludedFolders = new List<string>();
+                    var priorExclusions = TryGetListCaseInsensitive(_initialUserExcluded, username);
 
                     foreach (var topLevel in rootNode.Children)
                     {
@@ -406,12 +495,12 @@ namespace ProfileShift.UI.Views
                         {
                             includedFolders.Add(topLevel.FullPath);
                             SelectedFolderPaths.Add(topLevel.FullPath);
-                            CollectExcludedDescendants(topLevel, excludedFolders);
+                            CollectExcludedDescendants(topLevel, excludedFolders, priorExclusions);
                         }
                     }
 
                     UserFoldersMap[username] = includedFolders;
-                    UserExcludedFoldersMap[username] = excludedFolders;
+                    UserExcludedFoldersMap[username] = excludedFolders.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
                 }
                 else if (rootNode.NodeType == FolderNodeType.C_RootGroup)
                 {
@@ -426,9 +515,10 @@ namespace ProfileShift.UI.Views
                         {
                             SelectedRootFolders.Add(topLevel.FullPath);
                             SelectedFolderPaths.Add(topLevel.FullPath);
-                            CollectExcludedDescendants(topLevel, ExcludedRootFolders);
+                            CollectExcludedDescendants(topLevel, ExcludedRootFolders, _initialRootExcluded);
                         }
                     }
+                    ExcludedRootFolders = ExcludedRootFolders.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
                 }
             }
 
@@ -436,17 +526,29 @@ namespace ProfileShift.UI.Views
             Close();
         }
 
-        private void CollectExcludedDescendants(FolderNode node, List<string> excludedList)
+        private static void CollectExcludedDescendants(FolderNode node, List<string> excludedList, List<string>? priorExclusions)
         {
+            if (!node.ChildrenLoaded && priorExclusions != null)
+            {
+                foreach (var prior in priorExclusions)
+                {
+                    if (ExclusionFilter.IsSameOrSubdirectory(node.FullPath, prior))
+                        excludedList.Add(prior);
+                }
+                return;
+            }
+
             foreach (var child in node.Children)
             {
+                if (child.NodeType == FolderNodeType.Placeholder) continue;
+
                 if (child.IsChecked == false)
                 {
                     excludedList.Add(child.FullPath);
                 }
                 else if (child.IsChecked == null)
                 {
-                    CollectExcludedDescendants(child, excludedList);
+                    CollectExcludedDescendants(child, excludedList, priorExclusions);
                 }
             }
         }
@@ -458,4 +560,3 @@ namespace ProfileShift.UI.Views
         }
     }
 }
-

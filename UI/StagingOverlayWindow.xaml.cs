@@ -1,5 +1,5 @@
 using System;
-using System.Diagnostics;
+using System.Collections.Generic;
 using System.IO;
 using System.Threading.Tasks;
 using System.Windows;
@@ -18,22 +18,36 @@ namespace ProfileShift.UI
 
         private async void StagingOverlayWindow_Loaded(object sender, RoutedEventArgs e)
         {
-            await RunStagingProcessAsync();
+            try
+            {
+                await RunStagingProcessAsync();
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    UpdateStatus($"Setup encountered an error: {ex.Message}");
+                    await Task.Delay(2500);
+                }
+                catch { }
+            }
+            finally
+            {
+                try { Close(); } catch { }
+            }
         }
 
         private async Task RunStagingProcessAsync()
         {
-            string publicStaging = @"C:\System_ProfileShift_Staging";
+            string publicStaging = RestoreEngine.GetPublicStagingPath();
             string jsonConfigPath = Path.Combine(publicStaging, "Migration.json");
             string yamlConfigPath = Path.Combine(publicStaging, "Migration.yaml");
-
             string configPath = File.Exists(jsonConfigPath) ? jsonConfigPath : yamlConfigPath;
 
             if (!File.Exists(configPath))
             {
                 UpdateStatus("No migration configuration found. Closing...");
-                await Task.Delay(2000);
-                Close();
+                await Task.Delay(1500);
                 return;
             }
 
@@ -41,100 +55,166 @@ namespace ProfileShift.UI
             if (config == null)
             {
                 UpdateStatus("Failed to parse migration configuration.");
-                await Task.Delay(2000);
-                Close();
+                await Task.Delay(1500);
                 return;
             }
 
             string currentUsername = Environment.UserName;
-            string matchedUser = string.Empty;
+            string sourceUser = ResolveSourceUser(config, currentUsername);
 
-            foreach (var user in config.SelectedUsers)
+            string stagedUserDir = string.Empty;
+            if (!string.IsNullOrEmpty(sourceUser) && PathSafety.IsSafeSingleSegment(currentUsername))
             {
-                if (currentUsername.Equals(user, StringComparison.OrdinalIgnoreCase))
-                {
-                    matchedUser = user;
-                    break;
-                }
+                stagedUserDir = PathSafety.EnsureChildPath(Path.Combine(publicStaging, "StagedFiles"), currentUsername);
             }
 
-            if (string.IsNullOrEmpty(matchedUser))
+            if (string.IsNullOrEmpty(sourceUser) || (!Directory.Exists(stagedUserDir) && !config.TryGetUserSelection(sourceUser, out _)))
             {
-                UpdateStatus("Profile integration complete for other users.");
-                await Task.Delay(2000);
-                Close();
+                UpdateStatus("No staged migration tasks for this user account.");
+                await Task.Delay(1500);
                 return;
             }
 
-            UpdateStatus("Copying files and documents...");
-            string srcPath = Path.Combine(publicStaging, "StagedFiles", matchedUser);
             string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            var warnings = new List<string>();
 
-            if (Directory.Exists(srcPath))
+            UpdateStatus("Copying files and documents...");
+            if (Directory.Exists(stagedUserDir))
             {
-                await Task.Run(() =>
-                {
-                    var psi = new ProcessStartInfo
+                var copyRes = await ProcessRunner.RunAsync(
+                    "robocopy.exe",
+                    new[]
                     {
-                        FileName = "robocopy",
-                        Arguments = $"\"{srcPath}\" \"{userProfile}\" /E /MOVE /XJ /IS /IT /MT:16 /NFL /NDL /NJH /NJS /nc /ns /np",
-                        CreateNoWindow = true,
-                        UseShellExecute = false
-                    };
-                    using var p = Process.Start(psi);
-                    p?.WaitForExit();
-                });
-            }
+                        PathSafety.FormatDirectoryForRobocopy(stagedUserDir),
+                        PathSafety.FormatDirectoryForRobocopy(userProfile),
+                        "/E", "/COPY:DAT", "/DCOPY:DAT", "/XJ", "/IS", "/IT", "/MT:16",
+                        "/NFL", "/NDL", "/NJH", "/NJS", "/nc", "/ns", "/np"
+                    },
+                    timeout: null).ConfigureAwait(true);
 
-            UpdateStatus("Applying personalization, taskbar, and mapped drive settings...");
-            if (config.UserSelections.TryGetValue(matchedUser, out var uSelection))
-            {
-                SettingsMigrator.ApplyUserSettings(uSelection.Settings);
-                if (uSelection.EnvironmentVariables != null && uSelection.EnvironmentVariables.Count > 0)
+                if (copyRes.ExitCode >= 8)
                 {
-                    EnvironmentMigrator.ApplyUserEnvironmentVariables(uSelection.EnvironmentVariables);
+                    warnings.Add($"Some files could not be copied (robocopy exit code {copyRes.ExitCode}).");
                 }
             }
 
-            StartMenuMigrator.RestoreStartMenuPins(userProfile, publicStaging);
-
-            string appAssocXml = Path.Combine(publicStaging, "AppAssoc.xml");
-            if (File.Exists(appAssocXml))
+            UpdateStatus("Applying personalization, wallpaper, desktop icons & environment settings...");
+            config.TryGetUserSelection(sourceUser, out var uSelection);
+            string? restoredWallpaperPath = null;
+            if (uSelection != null)
             {
-                UpdateStatus("Restoring default application associations...");
-                SettingsMigrator.ImportDefaultAppAssociations(appAssocXml);
+                restoredWallpaperPath = SettingsMigrator.ApplyUserSettings(
+                    uSelection.Settings, sourceUser, userProfile, publicStaging, uSelection, msg => warnings.AddIfWarning(msg));
+
+                if (uSelection.EnvironmentVariablesTyped.Count > 0 || uSelection.EnvironmentVariables.Count > 0)
+                {
+                    EnvironmentMigrator.ApplyUserEnvironmentVariables(uSelection.EnvironmentVariables, uSelection.EnvironmentVariablesTyped);
+                }
             }
 
-            UpdateStatus("Generating Migration Summary report on Desktop...");
-            ReportGenerator.SaveReportToDesktop(config, matchedUser);
+            StartMenuMigrator.RestoreStartMenuPins(sourceUser, userProfile, publicStaging);
+            PowerAppsMigrator.RestoreUserPowerApps(sourceUser, userProfile, publicStaging, string.Empty, uSelection, msg => warnings.AddIfWarning(msg));
 
-            UpdateStatus("Finalizing profile integration...");
-            await Task.Delay(1500);
-
+            UpdateStatus("Finalizing staged user cleanup...");
+            // Delete ONLY this user's StagedFiles subfolder so additional staged users stay intact!
             try
             {
-                Process.Start(new ProcessStartInfo
-                {
-                    FileName = "schtasks.exe",
-                    Arguments = "/delete /tn \"ProfileShiftSetupIntegration\" /f",
-                    CreateNoWindow = true,
-                    UseShellExecute = false
-                })?.WaitForExit();
-
-                if (Directory.Exists(publicStaging))
-                {
-                    Directory.Delete(publicStaging, true);
-                }
+                if (Directory.Exists(stagedUserDir))
+                    Directory.Delete(stagedUserDir, true);
             }
             catch { }
 
-            UpdateStatus("Profile setup complete! Refreshing desktop...");
-            await Task.Delay(1000);
+            // Check if any other users remain in StagedFiles
+            string filesStaging = Path.Combine(publicStaging, "StagedFiles");
+            bool otherUsersRemaining = false;
+            try
+            {
+                if (Directory.Exists(filesStaging))
+                    otherUsersRemaining = Directory.GetDirectories(filesStaging).Length > 0;
+            }
+            catch { }
 
-            // Instantly apply wallpaper, theme, taskbar pins & file associations without logging off
-            ShellRefreshHelper.RefreshShell();
+            UpdateStatus("Refreshing desktop and shell...");
+            await Task.Delay(500);
 
-            Close();
+            // Shrink overlay out of the way before refreshing Explorer so desktop & native Win11 taskbar prompts are visible
+            WindowState = WindowState.Normal;
+            Width = 1;
+            Height = 1;
+            Left = -10000;
+            Top = -10000;
+            ShowInTaskbar = false;
+
+            ShellRefreshHelper.RefreshShell(restoredWallpaperPath);
+
+            TaskbarPinRestoreResult? taskbarResult = null;
+            if (uSelection?.TaskbarPins != null && uSelection.TaskbarPins.Count > 0)
+            {
+                taskbarResult = await TaskbarPinMigrator.RestoreTaskbarPinsAsync(
+                    uSelection.TaskbarPins,
+                    sourceUser,
+                    userProfile,
+                    publicStaging,
+                    msg => warnings.AddIfWarning(msg),
+                    () => Dispatcher.Invoke(() => { try { Activate(); } catch { } }),
+                    fn => Dispatcher.InvokeAsync(fn).Task.Unwrap()).ConfigureAwait(true);
+            }
+
+            // Generate Desktop HTML Summary Report with Missing Software & Taskbar status
+            var missingSoftware = SettingsMigrator.GetMissingSoftwareOnTarget(config, sourceUser);
+            var reportCtx = new RestoreReportContext
+            {
+                TargetUsername = currentUsername,
+                MissingSoftware = missingSoftware,
+                WingetManifestAvailable = File.Exists(Path.Combine(publicStaging, "winget_apps.json")),
+                TaskbarResult = taskbarResult,
+                Warnings = warnings
+            };
+            ReportGenerator.SaveReportToDesktop(config, sourceUser, reportCtx);
+
+            // If this was the LAST staged user, trigger self-destruct cleanup so zero files or tasks remain
+            if (!otherUsersRemaining)
+            {
+                ProcessRunner.Run("schtasks.exe", new[] { "/run", "/tn", RestoreEngine.CleanupTaskName }, TimeSpan.FromSeconds(5));
+                try
+                {
+                    string stagedExe = Path.Combine(publicStaging, "ProfileShift.exe");
+                    if (File.Exists(stagedExe))
+                    {
+                        var psi = new System.Diagnostics.ProcessStartInfo
+                        {
+                            FileName = stagedExe,
+                            CreateNoWindow = true,
+                            UseShellExecute = false
+                        };
+                        psi.ArgumentList.Add("--cleanup-staging");
+                        psi.ArgumentList.Add("--wait-pid");
+                        psi.ArgumentList.Add(Environment.ProcessId.ToString());
+                        System.Diagnostics.Process.Start(psi);
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private static string ResolveSourceUser(MigrationConfig config, string currentUsername)
+        {
+            if (config.UserNameMapping != null)
+            {
+                foreach (var kvp in config.UserNameMapping)
+                {
+                    if (string.Equals(kvp.Value, currentUsername, StringComparison.OrdinalIgnoreCase))
+                        return kvp.Key;
+                }
+            }
+
+            foreach (var user in config.SelectedUsers)
+            {
+                if (string.Equals(user, currentUsername, StringComparison.OrdinalIgnoreCase))
+                    return user;
+            }
+
+            return string.Empty;
         }
 
         private void UpdateStatus(string message)
@@ -143,6 +223,18 @@ namespace ProfileShift.UI
             {
                 StatusLabel.Text = message;
             });
+        }
+    }
+
+    internal static class WarningListExtensions
+    {
+        public static void AddIfWarning(this List<string> warnings, string message)
+        {
+            if (message.Contains("[Warning]", StringComparison.OrdinalIgnoreCase) ||
+                message.Contains("[Error]", StringComparison.OrdinalIgnoreCase))
+            {
+                warnings.Add(message);
+            }
         }
     }
 }

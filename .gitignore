@@ -20,3 +20,6 @@ packages/
 
 ## Publish outputs
 publish/
+dist/
+*.tmp
+Temp/

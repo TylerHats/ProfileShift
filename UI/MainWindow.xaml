@@ -1,9 +1,10 @@
 <Window x:Class="ProfileShift.UI.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Hat's ProfileShift" Height="820" Width="540" Icon="pack://application:,,,/ProfileShiftIcon.ico"
+        Title="Hat's ProfileShift" Height="935" Width="610" MinHeight="700" MinWidth="540"
+        Icon="pack://application:,,,/ProfileShiftIcon.ico"
         Background="#2F3136" Foreground="#D9D9D9"
-        WindowStartupLocation="CenterScreen" ResizeMode="CanMinimize"
+        WindowStartupLocation="CenterScreen" ResizeMode="CanResize"
         FontFamily="Segoe UI" FontSize="13">
     <Window.Resources>
         <ResourceDictionary>
@@ -16,22 +17,37 @@
     <Grid Margin="10">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
 
+        <!-- In-App Update Notification Banner -->
+        <Border x:Name="UpdateBanner" Grid.Row="0" Background="#202225" BorderBrush="#43B581" BorderThickness="1" CornerRadius="5" Padding="8,6" Margin="0,0,0,8" Visibility="Collapsed">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock x:Name="LblUpdateBanner" Grid.Column="0" Text="Update available!" Foreground="#43B581" FontWeight="SemiBold" VerticalAlignment="Center" TextWrapping="Wrap"/>
+                <Button x:Name="BtnDownloadUpdate" Grid.Column="1" Content="Download Update" Height="26" Padding="10,2" Background="#43B581" Foreground="#FFFFFF" FontWeight="Bold" Margin="8,0,4,0" Click="BtnDownloadUpdate_Click"/>
+                <Button x:Name="BtnDismissUpdate" Grid.Column="2" Content="✕" Width="26" Height="26" Background="#40444B" Foreground="#D9D9D9" Click="BtnDismissUpdate_Click"/>
+            </Grid>
+        </Border>
+
         <!-- Top Navigation Tabs -->
-        <Grid Grid.Row="0" Margin="0,0,0,10">
+        <Grid Grid.Row="1" Margin="0,0,0,10">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*"/>
                 <ColumnDefinition Width="*"/>
             </Grid.ColumnDefinitions>
-            <Button x:Name="BtnBackupTab" Grid.Column="0" Content="Backup (Export)" Height="38" Background="#36393F" FontWeight="Bold" Click="BtnBackupTab_Click"/>
-            <Button x:Name="BtnRestoreTab" Grid.Column="1" Content="Restore (Import)" Height="38" Background="#2F3136" Foreground="#808080" Click="BtnRestoreTab_Click"/>
+            <Button x:Name="BtnBackupTab" Grid.Column="0" Content="Backup (Export)" Height="38" Background="#36393F" Foreground="#D9D9D9" FontWeight="Bold" Click="BtnBackupTab_Click"/>
+            <Button x:Name="BtnRestoreTab" Grid.Column="1" Content="Restore (Import)" Height="38" Background="#2F3136" Foreground="#99AAB5" Click="BtnRestoreTab_Click"/>
         </Grid>
 
         <!-- Main Content Area -->
-        <Grid Grid.Row="1">
+        <Grid Grid.Row="2">
             <!-- Backup Tab Panel -->
             <Border x:Name="PanelBackup" Background="#36393F" CornerRadius="6" Padding="10">
                 <Grid>
@@ -50,18 +66,20 @@
                                 </Expander.Header>
                                 <StackPanel Margin="2,4,2,2">
                                     <TextBlock Text="Destination Folder:" Foreground="#D9D9D9" Margin="0,0,0,4"/>
-                                    <Grid Margin="0,0,0,8">
+                                    <Grid Margin="0,0,0,4">
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="*"/>
                                             <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="Auto"/>
                                         </Grid.ColumnDefinitions>
                                         <TextBox x:Name="TxtBackupPath" Grid.Column="0" Height="28"/>
-                                        <Button x:Name="BtnBrowseBackup" Grid.Column="1" Content="Browse" Width="70" Height="28" Margin="6,0,0,0" Click="BtnBrowseBackup_Click"/>
+                                        <Button x:Name="BtnBrowseBackup" Grid.Column="1" Content="Browse" Width="68" Height="28" Margin="6,0,0,0" Click="BtnBrowseBackup_Click"/>
+                                        <Button x:Name="BtnNetworkAuthBackup" Grid.Column="2" Content="🌐 Share" Width="74" Height="28" Margin="4,0,0,0" ToolTip="Authenticate to password-protected UNC/SMB share" Click="BtnNetworkAuthBackup_Click"/>
                                     </Grid>
-                                    <TextBlock x:Name="LblMediaWarning" Text="" Foreground="#43B581" Margin="0,0,0,8" FontWeight="SemiBold"/>
+                                    <TextBlock x:Name="LblMediaWarning" Text="" Foreground="#43B581" Margin="0,2,0,8" FontWeight="SemiBold" Visibility="Collapsed"/>
 
                                     <TextBlock Text="Select Users to Migrate:" Foreground="#D9D9D9" Margin="0,0,0,4"/>
-                                    <Border Background="#40444B" CornerRadius="4" Padding="6" Height="95" Margin="0,0,0,4">
+                                    <Border Background="#40444B" CornerRadius="4" Padding="5" Height="64" Margin="0,0,0,2">
                                         <ListBox x:Name="LstUsers" Background="Transparent" BorderThickness="0">
                                             <ListBox.ItemTemplate>
                                                 <DataTemplate>
@@ -79,33 +97,107 @@
                                     <TextBlock Text="⚙️ Migration Options &amp; Folders" FontWeight="Bold" Foreground="#FFFFFF" FontSize="13.5"/>
                                 </Expander.Header>
                                 <StackPanel Margin="2,4,2,2">
-                                    <CheckBox x:Name="ChkRootData" Content="Include Non-Standard C:\ Root Folders" IsChecked="True"/>
-                                    <CheckBox x:Name="ChkUserProfiles" Content="User Profile Directories (Desktop, Docs, Downloads)" IsChecked="True"/>
-                                    <CheckBox x:Name="ChkBrowsers" Content="Browser Profiles (Chrome, Edge, Firefox, Opera, Brave)" IsChecked="True"/>
-                                    <CheckBox x:Name="ChkSettings" Content="OS Settings, Wallpaper, Taskbar &amp; Printers" IsChecked="True"
-                                              Checked="ElevationOption_Changed" Unchecked="ElevationOption_Changed"/>
-                                    <CheckBox x:Name="ChkSoftware" Content="Generate Software Inventory Report" IsChecked="True"/>
-                                    <CheckBox x:Name="ChkIntegrity" Content="Perform File Integrity Verification" IsChecked="True"/>
+                                    <CheckBox x:Name="ChkRootData" Content="Include Non-Standard System Drive Root Folders" IsChecked="True"
+                                              Checked="EstimateOption_Changed" Unchecked="EstimateOption_Changed"/>
+                                    <CheckBox x:Name="ChkUserProfiles" Content="User Profile Directories (Desktop, Docs, Downloads, etc.)" IsChecked="True"
+                                              Checked="EstimateOption_Changed" Unchecked="EstimateOption_Changed"/>
+                                    <CheckBox x:Name="ChkBrowsers" Content="Browser &amp; Mail Profiles (Granular Selection Below)" IsChecked="True"
+                                              Checked="ChkBrowsers_Changed" Unchecked="ChkBrowsers_Changed"/>
 
-                                    <Button x:Name="BtnCustomizeFolders" Content="Customize Subfolders (Tree View)..." Height="28" Margin="0,8,0,2" Background="#40444B" Click="BtnCustomizeFolders_Click"/>
+                                    <Border x:Name="BrowserChecklistBorder" Background="#2F3136" CornerRadius="4" Padding="4" Margin="24,2,0,4">
+                                        <ItemsControl x:Name="LstBrowsers">
+                                            <ItemsControl.ItemsPanel>
+                                                <ItemsPanelTemplate>
+                                                    <WrapPanel/>
+                                                </ItemsPanelTemplate>
+                                            </ItemsControl.ItemsPanel>
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <CheckBox Content="{Binding Name}" IsChecked="{Binding IsSelected}" Margin="4,2,10,2" FontSize="12"/>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </Border>
+
+                                    <CheckBox x:Name="ChkSettings" Content="OS Settings, Wallpaper, Taskbar Pins, Printers &amp; Wi-Fi" IsChecked="True"
+                                              Checked="ElevationOption_Changed" Unchecked="ElevationOption_Changed"/>
+                                    <CheckBox x:Name="ChkPowerApps" Content="Power Apps Pack (RDP, VPN, SSH, VS Code, Terminal, Outlook)" IsChecked="True"/>
+                                    <CheckBox x:Name="ChkSoftware" Content="Generate Software Inventory &amp; Winget Manifest" IsChecked="True"/>
+                                    <CheckBox x:Name="ChkIntegrity" Content="Generate &amp; Verify SHA-256 Integrity Manifest" IsChecked="False"/>
+
+                                    <Button x:Name="BtnCustomizeFolders" Content="Customize Subfolders (Tree View)..." Height="28" Margin="0,5,0,2" Background="#40444B" Click="BtnCustomizeFolders_Click"/>
                                 </StackPanel>
                             </Expander>
 
-                            <!-- Section 3: Credential Migration -->
+                            <!-- Section 3: Performance, Presets & Automation -->
+                            <Expander IsExpanded="False">
+                                <Expander.Header>
+                                    <TextBlock Text="⚡ Performance, Presets &amp; Automation" FontWeight="Bold" Foreground="#FFFFFF" FontSize="13.5"/>
+                                </Expander.Header>
+                                <StackPanel Margin="2,4,2,2">
+                                    <CheckBox x:Name="ChkDifferential" Content="Differential Backup (Reuse existing folder &amp; skip unchanged files)" IsChecked="False"/>
+                                    <CheckBox x:Name="ChkCompress" Content="Compress Final Backup into .zip Archive" IsChecked="False"/>
+                                    <CheckBox x:Name="ChkVss" Content="Use WMI Volume Shadow Copy (VSS) for Open/Locked Files" IsChecked="False"
+                                              Checked="ElevationOption_Changed" Unchecked="ElevationOption_Changed"/>
+                                    <CheckBox x:Name="ChkDrivers" Content="Export 3rd-Party Hardware Drivers (pnputil)" IsChecked="False"
+                                              Checked="ElevationOption_Changed" Unchecked="ElevationOption_Changed"/>
+
+                                    <Grid Margin="0,6,0,6">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="65"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="65"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="Robocopy Threads (/MT):" VerticalAlignment="Center" Margin="0,0,6,0" FontSize="12"/>
+                                        <TextBox x:Name="TxtRobocopyThreads" Grid.Column="1" Text="16" Height="26" Margin="0,0,12,0"/>
+                                        <TextBlock Grid.Column="2" Text="IPG (ms):" VerticalAlignment="Center" Margin="0,0,6,0" FontSize="12"/>
+                                        <TextBox x:Name="TxtRobocopyIpg" Grid.Column="3" Text="0" Height="26"/>
+                                    </Grid>
+
+                                    <TextBlock Text="Pre-Backup Script Hook (.ps1 / .bat):" Foreground="#D9D9D9" FontSize="12" Margin="0,2,0,2"/>
+                                    <Grid Margin="0,0,0,6">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="TxtPreBackupHook" Grid.Column="0" Height="26"/>
+                                        <Button x:Name="BtnBrowsePreHook" Grid.Column="1" Content="..." Width="36" Height="26" Margin="4,0,0,0" Click="BtnBrowsePreHook_Click"/>
+                                    </Grid>
+
+                                    <TextBlock Text="Post-Restore Script Hook (.ps1 / .bat):" Foreground="#D9D9D9" FontSize="12" Margin="0,2,0,2"/>
+                                    <Grid Margin="0,0,0,8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="TxtPostRestoreHook" Grid.Column="0" Height="26"/>
+                                        <Button x:Name="BtnBrowsePostHook" Grid.Column="1" Content="..." Width="36" Height="26" Margin="4,0,0,0" Click="BtnBrowsePostHook_Click"/>
+                                    </Grid>
+
+                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                                        <Button x:Name="BtnLoadPreset" Content="Load Config Preset..." Height="26" Background="#40444B" Margin="0,0,6,0" Click="BtnLoadPreset_Click"/>
+                                        <Button x:Name="BtnSavePreset" Content="Save Config Preset..." Height="26" Background="#40444B" Click="BtnSavePreset_Click"/>
+                                    </StackPanel>
+                                </StackPanel>
+                            </Expander>
+
+                            <!-- Section 4: Credential Migration -->
                             <Expander IsExpanded="False">
                                 <Expander.Header>
                                     <TextBlock Text="🔐 Credential &amp; Password Migration" FontWeight="Bold" Foreground="#FFFFFF" FontSize="13.5"/>
                                 </Expander.Header>
                                 <StackPanel Margin="2,4,2,2">
-                                    <CheckBox x:Name="ChkCredentialManager" Content="Credential Manager (RDP, Drives, VPN Passwords)" IsChecked="False"
+                                    <TextBlock x:Name="LblCredentialSummary" Text="" Foreground="#99AAB5" FontSize="11.5" TextWrapping="Wrap" Margin="4,0,4,6"/>
+                                    <CheckBox x:Name="ChkCredentialManager" Content="Credential Manager &amp; Windows Vault (RDP, Drives, VPN)" IsChecked="False"
                                               Checked="CredentialOption_Changed" Unchecked="CredentialOption_Changed"/>
-                                    <CheckBox x:Name="ChkBrowserPasswords" Content="Browser Saved Passwords (Chrome, Edge, Brave, Vivaldi)" IsChecked="False"
+                                    <CheckBox x:Name="ChkBrowserPasswords" Content="Browser Saved Passwords (Chrome, Edge, Brave, Vivaldi, Opera)" IsChecked="False"
                                               Checked="CredentialOption_Changed" Unchecked="CredentialOption_Changed"/>
 
-                                    <!-- Password Export Warning Banner -->
                                     <Border x:Name="PasswordWarningBanner" Background="#33FFA500" CornerRadius="4" Padding="8" Margin="0,6,0,2" Visibility="Collapsed">
                                         <TextBlock TextWrapping="Wrap" Foreground="#FFD580" FontSize="11.5">
-                                            ⚠️ You will be prompted to set a passphrase to encrypt exported credentials. You'll need this same passphrase when restoring on the target machine. Ensure your backup destination is secure.
+                                            ⚠️ You will be prompted to set a passphrase to encrypt exported credentials (plus Wi-Fi keys &amp; SSH keys) with AES-256-GCM. You will need the same passphrase during restore.
                                         </TextBlock>
                                     </Border>
                                 </StackPanel>
@@ -120,60 +212,91 @@
 
                     <Grid Grid.Row="2">
                         <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <Button x:Name="BtnStartBackup" Grid.Column="0" Height="36" Background="#7289DA" Foreground="White" Click="BtnStartBackup_Click">
+                        <Button x:Name="BtnDryRun" Grid.Column="0" Content="Dry Run" Width="78" Height="36" Background="#40444B" Foreground="#D9D9D9" Margin="0,0,6,0" ToolTip="Simulate backup using Robocopy /L without modifying files" Click="BtnDryRun_Click"/>
+                        <Button x:Name="BtnStartBackup" Grid.Column="1" Height="36" Background="#7289DA" Foreground="White" Click="BtnStartBackup_Click">
                             <StackPanel Orientation="Horizontal">
                                 <TextBlock x:Name="UacShieldBackup" Text="🛡️ " FontSize="14" Visibility="Collapsed" VerticalAlignment="Center"/>
                                 <TextBlock Text="Start Backup" FontWeight="Bold" VerticalAlignment="Center"/>
                             </StackPanel>
                         </Button>
-                        <Button x:Name="BtnCancelBackup" Grid.Column="1" Content="Cancel" Width="80" Height="36" Background="#B33232" Foreground="White" IsEnabled="False" Margin="6,0,0,0" Click="BtnCancelBackup_Click"/>
+                        <Button x:Name="BtnCancelBackup" Grid.Column="2" Content="Cancel" Width="78" Height="36" Background="#B33232" Foreground="White" IsEnabled="False" Margin="6,0,0,0" Click="BtnCancelBackup_Click"/>
                     </Grid>
                 </Grid>
             </Border>
 
             <!-- Restore Tab Panel -->
             <Border x:Name="PanelRestore" Background="#36393F" CornerRadius="6" Padding="12" Visibility="Collapsed">
-                <StackPanel>
-                    <TextBlock Text="Backup Source Folder:" Foreground="#D9D9D9" Margin="0,0,0,4"/>
-                    <Grid Margin="0,0,0,10">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBox x:Name="TxtRestorePath" Grid.Column="0" Height="28" TextChanged="TxtRestorePath_TextChanged"/>
-                        <Button x:Name="BtnBrowseRestore" Grid.Column="1" Content="Browse" Width="70" Height="28" Margin="6,0,0,0" Click="BtnBrowseRestore_Click"/>
-                    </Grid>
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel>
+                        <TextBlock Text="Backup Source Folder or .zip Archive:" Foreground="#D9D9D9" Margin="0,0,0,4"/>
+                        <Grid Margin="0,0,0,10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBox x:Name="TxtRestorePath" Grid.Column="0" Height="28" TextChanged="TxtRestorePath_TextChanged"/>
+                            <Button x:Name="BtnBrowseRestore" Grid.Column="1" Content="Folder" Width="60" Height="28" Margin="4,0,0,0" Click="BtnBrowseRestore_Click"/>
+                            <Button x:Name="BtnBrowseRestoreZip" Grid.Column="2" Content=".zip" Width="46" Height="28" Margin="4,0,0,0" Click="BtnBrowseRestoreZip_Click"/>
+                            <Button x:Name="BtnNetworkAuthRestore" Grid.Column="3" Content="🌐" Width="34" Height="28" Margin="4,0,0,0" ToolTip="Authenticate to UNC/SMB share" Click="BtnNetworkAuthRestore_Click"/>
+                        </Grid>
 
-                    <TextBlock Text="Users Available in Backup:" Foreground="#D9D9D9" Margin="0,0,0,4"/>
-                    <Border Background="#40444B" CornerRadius="4" Padding="6" Height="120" Margin="0,0,0,10">
-                        <ListBox x:Name="LstRestoreUsers" Background="Transparent" BorderThickness="0">
-                            <ListBox.ItemTemplate>
-                                <DataTemplate>
-                                    <CheckBox Content="{Binding}" Foreground="#D9D9D9" IsChecked="True"/>
-                                </DataTemplate>
-                            </ListBox.ItemTemplate>
-                        </ListBox>
-                    </Border>
+                        <TextBlock Text="Users in Backup (Select &amp; Map Target Account):" Foreground="#D9D9D9" Margin="0,0,0,4"/>
+                        <Border Background="#40444B" CornerRadius="4" Padding="6" Height="130" Margin="0,0,0,10">
+                            <ListBox x:Name="LstRestoreUsers" Background="Transparent" BorderThickness="0">
+                                <ListBox.ItemTemplate>
+                                    <DataTemplate>
+                                        <Grid Margin="0,2">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="180"/>
+                                            </Grid.ColumnDefinitions>
+                                            <CheckBox Grid.Column="0" Content="{Binding SourceUsername}" IsChecked="{Binding IsSelected, Mode=TwoWay}" VerticalAlignment="Center"/>
+                                            <TextBlock Grid.Column="1" Text=" → " Foreground="#99AAB5" VerticalAlignment="Center" Margin="4,0"/>
+                                            <TextBlock Grid.Column="2" Text="Target:" Foreground="#99AAB5" FontSize="11.5" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                            <ComboBox Grid.Column="3" IsEditable="True" Height="24"
+                                                      ItemsSource="{Binding RelativeSource={RelativeSource AncestorType=Window}, Path=AvailableTargetUsernames}"
+                                                      Text="{Binding TargetUsername, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"/>
+                                        </Grid>
+                                    </DataTemplate>
+                                </ListBox.ItemTemplate>
+                            </ListBox>
+                        </Border>
 
-                    <!-- Restore credential info -->
-                    <TextBlock x:Name="LblRestoreCredentialInfo" Text="" Foreground="#43B581" FontWeight="SemiBold" 
-                               TextWrapping="Wrap" Margin="0,0,0,10" Visibility="Collapsed"/>
+                        <TextBlock Text="Restore Mode:" Foreground="#D9D9D9" Margin="0,0,0,2"/>
+                        <RadioButton x:Name="RadRestoreNow" Content="Restore Now to Active User (Instant in-session restore, no logoff)" IsChecked="True"
+                                     Checked="RestoreMode_Changed"/>
+                        <RadioButton x:Name="RadStageLogon" Content="Stage for First Logon (Multi-user / New account full-screen overlay)" IsChecked="False"
+                                     Checked="RestoreMode_Changed" Margin="4,2,4,8"/>
 
-                    <Button x:Name="BtnStartRestore" Height="40" Background="#7289DA" Foreground="White" Click="BtnStartRestore_Click">
-                        <StackPanel Orientation="Horizontal">
-                            <TextBlock x:Name="UacShieldRestore" Text="🛡️ " FontSize="14" VerticalAlignment="Center"/>
-                            <TextBlock Text="Stage Migration Data" FontWeight="Bold" VerticalAlignment="Center"/>
-                        </StackPanel>
-                    </Button>
-                </StackPanel>
+                        <CheckBox x:Name="ChkVerifyIntegrityOnRestore" Content="Verify SHA-256 Integrity Manifest before restoring" IsChecked="False"/>
+                        <CheckBox x:Name="ChkIncludeDriversOnRestore" Content="Install Exported Hardware Drivers (pnputil)" IsChecked="False" Visibility="Collapsed"
+                                  Checked="ElevationOption_Changed" Unchecked="ElevationOption_Changed"/>
+                        <CheckBox x:Name="ChkAllowPostRestoreHook" Content="Authorize running Post-Restore Script Hook from backup" IsChecked="False" Visibility="Collapsed"/>
+
+                        <TextBlock x:Name="LblRestoreCredentialInfo" Text="" Foreground="#43B581" FontWeight="SemiBold"
+                                   TextWrapping="Wrap" Margin="0,8,0,10" Visibility="Collapsed"/>
+
+                        <Button x:Name="BtnStartRestore" Height="40" Background="#7289DA" Foreground="White" Click="BtnStartRestore_Click" Margin="0,4,0,0">
+                            <StackPanel Orientation="Horizontal">
+                                <TextBlock x:Name="UacShieldRestore" Text="🛡️ " FontSize="14" Visibility="Collapsed" VerticalAlignment="Center"/>
+                                <TextBlock x:Name="LblRestoreButton" Text="Restore Migration Data Now" FontWeight="Bold" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
+                    </StackPanel>
+                </ScrollViewer>
             </Border>
         </Grid>
 
         <!-- Status & Log Output -->
-        <StackPanel Grid.Row="2" Margin="0,10,0,0">
+        <StackPanel Grid.Row="3" Margin="0,10,0,0">
             <Grid Margin="0,0,0,4">
                 <TextBlock x:Name="TxtStatus" Text="Ready" Foreground="#D9D9D9" HorizontalAlignment="Left" VerticalAlignment="Center"/>
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
@@ -182,7 +305,7 @@
                 </StackPanel>
             </Grid>
             <ProgressBar x:Name="MainProgressBar" Height="12" Background="#40444B" Foreground="#43B581" Margin="0,0,0,8"/>
-            <TextBox x:Name="TxtLog" Height="100" IsReadOnly="True" VerticalScrollBarVisibility="Auto" Background="#202225" Foreground="#D9D9D9" FontFamily="Consolas" FontSize="11"/>
+            <TextBox x:Name="TxtLog" Height="74" IsReadOnly="True" VerticalScrollBarVisibility="Auto" Background="#202225" Foreground="#D9D9D9" FontFamily="Consolas" FontSize="11"/>
         </StackPanel>
     </Grid>
 </Window>

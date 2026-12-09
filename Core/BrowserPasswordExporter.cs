@@ -12,10 +12,22 @@ using ProfileShift.Models;
 
 namespace ProfileShift.Core
 {
+    public class BrowserPasswordExportResult
+    {
+        public int ExportedCount { get; set; }
+        public List<string> V20BlockedBrowsers { get; set; } = new List<string>();
+        public List<string> RunningBrowsers { get; set; } = new List<string>();
+    }
+
+    public class BrowserPasswordImportResult
+    {
+        public int ImportedEntriesCount { get; set; }
+        public string TempCsvDirectory { get; set; } = string.Empty;
+        public List<string> GeneratedCsvFiles { get; set; } = new List<string>();
+    }
+
     public static class BrowserPasswordExporter
     {
-        // --- Win32 DPAPI P/Invoke ---
-
         [StructLayout(LayoutKind.Sequential)]
         private struct DATA_BLOB
         {
@@ -36,28 +48,24 @@ namespace ProfileShift.Core
         [DllImport("kernel32.dll")]
         private static extern IntPtr LocalFree(IntPtr hMem);
 
-        /// <summary>
-        /// Browser definitions — maps browser name to its User Data directory
-        /// relative to the user profile path.
-        /// </summary>
-        private static readonly (string Name, string RelativeUserDataPath, string ExeName)[] ChromiumBrowsers = new[]
+        private static readonly (string Name, string RelativeUserDataPath, string ExeName, bool SingleRootProfileSupported)[] ChromiumBrowsers = new[]
         {
-            ("Google Chrome",   @"AppData\Local\Google\Chrome\User Data",               "chrome.exe"),
-            ("Microsoft Edge",  @"AppData\Local\Microsoft\Edge\User Data",              "msedge.exe"),
-            ("Brave Browser",   @"AppData\Local\BraveSoftware\Brave-Browser\User Data", "brave.exe"),
-            ("Vivaldi",         @"AppData\Local\Vivaldi\User Data",                     "vivaldi.exe"),
-            ("Opera",           @"AppData\Roaming\Opera Software\Opera Stable",         "opera.exe"),
+            ("Google Chrome",   @"AppData\Local\Google\Chrome\User Data",               "chrome.exe",  false),
+            ("Microsoft Edge",  @"AppData\Local\Microsoft\Edge\User Data",              "msedge.exe",  false),
+            ("Brave Browser",   @"AppData\Local\BraveSoftware\Brave-Browser\User Data", "brave.exe",   false),
+            ("Vivaldi",         @"AppData\Local\Vivaldi\User Data",                     "vivaldi.exe", false),
+            ("Opera",           @"AppData\Roaming\Opera Software\Opera Stable",         "opera.exe",   true),
+            ("Opera GX",        @"AppData\Roaming\Opera Software\Opera GX Stable",      "opera.exe",   true),
+            ("Arc",             @"AppData\Local\Packages\TheBrowserCompany.Arc_ttt1ap7aakyb4\LocalCache\Local\Arc\User Data", "Arc.exe", false),
         };
 
-        // --- Native Extract Mode ---
-
-        /// <summary>
-        /// Exports browser passwords using native DPAPI decryption for all detected
-        /// Chromium browser profiles. Saves results as a DPAPI-encrypted JSON file.
-        /// Requires the browser processes to be closed.
-        /// </summary>
-        public static int ExportPasswordsNative(string userProfilePath, string backupDir, string passphrase, Action<string>? log = null)
+        public static BrowserPasswordExportResult ExportPasswordsNativeDetailed(
+            string userProfilePath,
+            string backupDir,
+            string passphrase,
+            Action<string>? log = null)
         {
+            var exportResult = new BrowserPasswordExportResult();
             var allPasswords = new List<BrowserPasswordEntry>();
 
             foreach (var browser in ChromiumBrowsers)
@@ -66,103 +74,134 @@ namespace ProfileShift.Core
                 if (!Directory.Exists(userDataPath))
                     continue;
 
-                // Check if the browser is running
                 string processName = Path.GetFileNameWithoutExtension(browser.ExeName);
                 var runningProcesses = Process.GetProcessesByName(processName);
-                if (runningProcesses.Length > 0)
+                try
                 {
-                    log?.Invoke($"  {browser.Name}: Browser is running — cannot access password database. Skipping.");
+                    if (runningProcesses.Length > 0)
+                    {
+                        log?.Invoke($"[Warning]   {browser.Name}: Browser is running — close it first or use Browser-Assisted mode. Skipping.");
+                        exportResult.RunningBrowsers.Add(browser.Name);
+                        continue;
+                    }
+                }
+                finally
+                {
                     foreach (var p in runningProcesses) p.Dispose();
-                    continue;
                 }
 
                 try
                 {
-                    // Read the master AES key from Local State
-                    byte[]? masterKey = ExtractChromiumMasterKey(userDataPath);
+                    var (masterKey, hasAppBoundOnlyKey) = ExtractChromiumMasterKey(userDataPath);
                     if (masterKey == null)
                     {
-                        log?.Invoke($"  {browser.Name}: Could not extract master key. Skipping.");
+                        if (hasAppBoundOnlyKey)
+                        {
+                            log?.Invoke($"[Warning]   {browser.Name}: Uses Chrome/Edge v20 App-Bound Encryption — native export cannot bypass v20; use Browser-Assisted mode.");
+                            exportResult.V20BlockedBrowsers.Add(browser.Name);
+                        }
+                        else
+                        {
+                            log?.Invoke($"[Warning]   {browser.Name}: Could not extract master key. Skipping.");
+                        }
                         continue;
                     }
 
-                    // Find all profile directories
-                    var profiles = GetChromiumProfiles(userDataPath);
-                    int browserTotal = 0;
-
-                    foreach (var (profileDir, profileName) in profiles)
+                    try
                     {
-                        string loginDataPath = Path.Combine(profileDir, "Login Data");
-                        if (!File.Exists(loginDataPath))
-                            continue;
+                        var profiles = GetChromiumProfiles(userDataPath, browser.SingleRootProfileSupported);
+                        int browserTotal = 0;
+                        int browserV20Blocked = 0;
 
-                        var passwords = ExtractPasswordsFromLoginData(loginDataPath, masterKey, browser.Name, profileName, log);
-                        allPasswords.AddRange(passwords);
-                        browserTotal += passwords.Count;
+                        foreach (var (profileDir, profileName) in profiles)
+                        {
+                            string loginDataPath = Path.Combine(profileDir, "Login Data");
+                            if (!File.Exists(loginDataPath))
+                                continue;
+
+                            var (passwords, v20Blocked) = ExtractPasswordsFromLoginData(loginDataPath, masterKey, browser.Name, profileName, log);
+                            allPasswords.AddRange(passwords);
+                            browserTotal += passwords.Count;
+                            browserV20Blocked += v20Blocked;
+                        }
+
+                        if (browserV20Blocked > 0)
+                        {
+                            exportResult.V20BlockedBrowsers.Add(browser.Name);
+                            log?.Invoke($"[Warning]   {browser.Name}: {browserV20Blocked} entry/entries use App-Bound Encryption (v20) and could not be decrypted natively — use Browser-Assisted mode to export those.");
+                        }
+
+                        log?.Invoke($"  {browser.Name}: Exported {browserTotal} passwords from {profiles.Count} profile(s).");
                     }
-
-                    log?.Invoke($"  {browser.Name}: Exported {browserTotal} passwords from {profiles.Count} profile(s).");
+                    finally
+                    {
+                        CryptographicOperations.ZeroMemory(masterKey);
+                    }
                 }
                 catch (Exception ex)
                 {
-                    log?.Invoke($"  {browser.Name}: Error during export — {ex.Message}");
+                    log?.Invoke($"[Warning]   {browser.Name}: Error during export — {ex.Message}");
                 }
             }
 
             if (allPasswords.Count == 0)
             {
-                log?.Invoke("Browser Passwords: No passwords found to export.");
-                return 0;
+                log?.Invoke("Browser Passwords: No passwords exported natively.");
+                return exportResult;
             }
 
-            // Serialize and encrypt with passphrase
             string json = JsonSerializer.Serialize(allPasswords, new JsonSerializerOptions { WriteIndented = true });
             byte[] jsonBytes = Encoding.UTF8.GetBytes(json);
-            PortableEncryption.EncryptToFile(jsonBytes, passphrase, Path.Combine(backupDir, "BrowserPasswords.dat"));
+            try
+            {
+                PortableEncryption.EncryptToFile(jsonBytes, passphrase, Path.Combine(backupDir, "BrowserPasswords.dat"));
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(jsonBytes);
+            }
 
-            log?.Invoke($"Browser Passwords: Exported {allPasswords.Count} total passwords (encrypted).");
-            return allPasswords.Count;
+            exportResult.ExportedCount = allPasswords.Count;
+            log?.Invoke($"Browser Passwords: Exported {allPasswords.Count} total passwords (AES-256-GCM encrypted).");
+            return exportResult;
         }
 
-        /// <summary>
-        /// Reads the Chromium master AES key from the Local State file,
-        /// then decrypts it using DPAPI CryptUnprotectData.
-        /// </summary>
-        private static byte[]? ExtractChromiumMasterKey(string userDataPath)
+        public static int ExportPasswordsNative(string userProfilePath, string backupDir, string passphrase, Action<string>? log = null)
+        {
+            return ExportPasswordsNativeDetailed(userProfilePath, backupDir, passphrase, log).ExportedCount;
+        }
+
+        private static (byte[]? MasterKey, bool HasAppBoundOnlyKey) ExtractChromiumMasterKey(string userDataPath)
         {
             string localStatePath = Path.Combine(userDataPath, "Local State");
             if (!File.Exists(localStatePath))
-                return null;
+                return (null, false);
 
             string localStateJson = File.ReadAllText(localStatePath);
             using var doc = JsonDocument.Parse(localStateJson);
 
             if (!doc.RootElement.TryGetProperty("os_crypt", out var osCrypt))
-                return null;
+                return (null, false);
+
+            bool hasAppBound = osCrypt.TryGetProperty("app_bound_encrypted_key", out _);
+
             if (!osCrypt.TryGetProperty("encrypted_key", out var encKeyElement))
-                return null;
+                return (null, hasAppBound);
 
             string encKeyBase64 = encKeyElement.GetString() ?? string.Empty;
             if (string.IsNullOrEmpty(encKeyBase64))
-                return null;
+                return (null, hasAppBound);
 
             byte[] encKeyBytes = Convert.FromBase64String(encKeyBase64);
-
-            // Strip the "DPAPI" prefix (5 bytes)
             if (encKeyBytes.Length < 5)
-                return null;
+                return (null, hasAppBound);
 
             byte[] dpapiBlob = new byte[encKeyBytes.Length - 5];
             Array.Copy(encKeyBytes, 5, dpapiBlob, 0, dpapiBlob.Length);
 
-            // Decrypt with DPAPI
-            return DpapiDecrypt(dpapiBlob);
+            return (DpapiDecrypt(dpapiBlob), hasAppBound);
         }
 
-        /// <summary>
-        /// Decrypts a DPAPI-protected byte array using CryptUnprotectData.
-        /// Works only for the current user's data.
-        /// </summary>
         private static byte[]? DpapiDecrypt(byte[] encryptedData)
         {
             var dataIn = new DATA_BLOB();
@@ -192,20 +231,22 @@ namespace ProfileShift.Core
             }
         }
 
-        /// <summary>
-        /// Finds all Chrome/Edge profile subdirectories in the User Data folder.
-        /// Returns tuples of (full path, display name).
-        /// </summary>
-        private static List<(string Path, string Name)> GetChromiumProfiles(string userDataPath)
+        private static List<(string Path, string Name)> GetChromiumProfiles(string userDataPath, bool singleRootProfileSupported)
         {
             var profiles = new List<(string, string)>();
 
-            // Default profile
-            string defaultProfile = Path.Combine(userDataPath, "Default");
-            if (Directory.Exists(defaultProfile))
-                profiles.Add((defaultProfile, "Default"));
+            // Opera / Opera GX store Login Data directly inside the root profile directory
+            if (singleRootProfileSupported && File.Exists(Path.Combine(userDataPath, "Login Data")))
+            {
+                profiles.Add((userDataPath, "Default"));
+            }
 
-            // Numbered profiles: "Profile 1", "Profile 2", etc.
+            string defaultProfile = Path.Combine(userDataPath, "Default");
+            if (Directory.Exists(defaultProfile) && !profiles.Any(p => string.Equals(p.Item1, defaultProfile, StringComparison.OrdinalIgnoreCase)))
+            {
+                profiles.Add((defaultProfile, "Default"));
+            }
+
             try
             {
                 foreach (var dir in Directory.GetDirectories(userDataPath, "Profile *"))
@@ -219,16 +260,12 @@ namespace ProfileShift.Core
             return profiles;
         }
 
-        /// <summary>
-        /// Reads and decrypts all password entries from a Chromium Login Data SQLite file.
-        /// Copies the file to a temp location first to avoid locking issues.
-        /// </summary>
-        private static List<BrowserPasswordEntry> ExtractPasswordsFromLoginData(
+        private static (List<BrowserPasswordEntry> Passwords, int V20BlockedCount) ExtractPasswordsFromLoginData(
             string loginDataPath, byte[] masterKey, string browserName, string profileName, Action<string>? log = null)
         {
             var passwords = new List<BrowserPasswordEntry>();
+            int v20Blocked = 0;
 
-            // Copy Login Data to a temp file to avoid SQLite lock conflicts
             string tempCopy = Path.Combine(Path.GetTempPath(), $"ProfileShift_LoginData_{Guid.NewGuid():N}.db");
 
             try
@@ -253,7 +290,12 @@ namespace ProfileShift.Core
                     if (encPassword.Length == 0)
                         continue;
 
-                    string? decrypted = DecryptChromiumPassword(encPassword, masterKey);
+                    var (decrypted, isV20Failure) = DecryptChromiumPassword(encPassword, masterKey);
+                    if (isV20Failure)
+                    {
+                        v20Blocked++;
+                        continue;
+                    }
                     if (string.IsNullOrEmpty(decrypted))
                         continue;
 
@@ -269,42 +311,41 @@ namespace ProfileShift.Core
             }
             catch (Exception ex)
             {
-                log?.Invoke($"    {browserName}/{profileName}: Error reading Login Data — {ex.Message}");
+                log?.Invoke($"[Warning]     {browserName}/{profileName}: Error reading Login Data — {ex.Message}");
             }
             finally
             {
-                try { File.Delete(tempCopy); } catch { }
+                PortableEncryption.SecureDeleteFile(tempCopy);
             }
 
-            return passwords;
+            return (passwords, v20Blocked);
         }
 
-        /// <summary>
-        /// Decrypts a Chromium password value using AES-256-GCM.
-        /// Password blobs start with "v10" or "v20" (3-byte version prefix),
-        /// followed by 12-byte nonce, then the AES-GCM ciphertext+tag.
-        /// </summary>
-        private static string? DecryptChromiumPassword(byte[] encPassword, byte[] masterKey)
+        private static (string? Plaintext, bool IsV20Failure) DecryptChromiumPassword(byte[] encPassword, byte[] masterKey)
         {
+            bool isV20 = encPassword.Length > 3 &&
+                         encPassword[0] == 'v' &&
+                         encPassword[1] == '2' &&
+                         encPassword[2] == '0';
+            bool isV10 = encPassword.Length > 3 &&
+                         encPassword[0] == 'v' &&
+                         encPassword[1] == '1' &&
+                         encPassword[2] == '0';
+
             try
             {
-                // Check for v10/v20 prefix (indicates AES-GCM encryption with master key)
-                if (encPassword.Length > 3 &&
-                    encPassword[0] == 'v' &&
-                    (encPassword[1] == '1' || encPassword[1] == '2') &&
-                    encPassword[2] == '0')
+                if (isV10 || isV20)
                 {
-                    // v10/v20 format: [3-byte prefix][12-byte nonce][ciphertext][16-byte auth tag]
                     const int nonceLength = 12;
                     const int tagLength = 16;
+
+                    if (encPassword.Length <= 3 + nonceLength + tagLength)
+                        return (null, isV20);
 
                     byte[] nonce = new byte[nonceLength];
                     Array.Copy(encPassword, 3, nonce, 0, nonceLength);
 
                     int ciphertextLength = encPassword.Length - 3 - nonceLength - tagLength;
-                    if (ciphertextLength <= 0)
-                        return null;
-
                     byte[] ciphertext = new byte[ciphertextLength];
                     Array.Copy(encPassword, 3 + nonceLength, ciphertext, 0, ciphertextLength);
 
@@ -312,32 +353,43 @@ namespace ProfileShift.Core
                     Array.Copy(encPassword, encPassword.Length - tagLength, tag, 0, tagLength);
 
                     byte[] plaintext = new byte[ciphertextLength];
-
-                    using var aesGcm = new AesGcm(masterKey, tagLength);
-                    aesGcm.Decrypt(nonce, ciphertext, tag, plaintext);
-
-                    return Encoding.UTF8.GetString(plaintext);
+                    try
+                    {
+                        using var aesGcm = new AesGcm(masterKey, tagLength);
+                        aesGcm.Decrypt(nonce, ciphertext, tag, plaintext);
+                        return (Encoding.UTF8.GetString(plaintext), false);
+                    }
+                    finally
+                    {
+                        CryptographicOperations.ZeroMemory(plaintext);
+                    }
                 }
                 else
                 {
-                    // Legacy DPAPI-only encryption (older Chrome versions)
                     byte[]? decrypted = DpapiDecrypt(encPassword);
-                    return decrypted != null ? Encoding.UTF8.GetString(decrypted) : null;
+                    if (decrypted == null) return (null, false);
+                    try
+                    {
+                        return (Encoding.UTF8.GetString(decrypted), false);
+                    }
+                    finally
+                    {
+                        CryptographicOperations.ZeroMemory(decrypted);
+                    }
                 }
+            }
+            catch (CryptographicException)
+            {
+                return (null, isV20);
             }
             catch
             {
-                return null;
+                return (null, false);
             }
         }
 
         // --- Browser-Assisted Mode ---
 
-        /// <summary>
-        /// Opens each detected Chromium browser to its password manager page,
-        /// one profile at a time, so the user can manually export passwords.
-        /// Returns the list of browser/profile pairs that were opened.
-        /// </summary>
         public static List<(string Browser, string Profile, string ExePath)> GetBrowserProfilesForAssistedExport(string userProfilePath)
         {
             var results = new List<(string, string, string)>();
@@ -348,12 +400,11 @@ namespace ProfileShift.Core
                 if (!Directory.Exists(userDataPath))
                     continue;
 
-                // Find the browser executable
                 string? exePath = FindBrowserExecutable(browser.ExeName);
                 if (exePath == null)
                     continue;
 
-                var profiles = GetChromiumProfiles(userDataPath);
+                var profiles = GetChromiumProfiles(userDataPath, browser.SingleRootProfileSupported);
                 foreach (var (_, profileName) in profiles)
                 {
                     results.Add((browser.Name, profileName, exePath));
@@ -363,40 +414,37 @@ namespace ProfileShift.Core
             return results;
         }
 
-        /// <summary>
-        /// Launches a specific browser profile to its password manager page.
-        /// </summary>
         public static void OpenBrowserPasswordPage(string browserName, string profileName, string exePath)
         {
-            string passwordUrl = browserName switch
-            {
-                "Google Chrome"  => "chrome://password-manager/passwords",
-                "Microsoft Edge" => "edge://settings/passwords",
-                "Brave Browser"  => "brave://settings/passwords",
-                "Vivaldi"        => "vivaldi://settings/passwords",
-                "Opera"          => "opera://settings/passwords",
-                _                => "about:settings"
-            };
-
-            string args = $"--profile-directory=\"{profileName}\" \"{passwordUrl}\"";
+            string passwordUrl = GetPasswordSettingsUrl(browserName, isImport: false);
 
             try
             {
-                Process.Start(new ProcessStartInfo
+                var psi = new ProcessStartInfo
                 {
                     FileName = exePath,
-                    Arguments = args,
                     UseShellExecute = false
-                });
+                };
+                if (!string.IsNullOrWhiteSpace(profileName) && !browserName.StartsWith("Opera", StringComparison.OrdinalIgnoreCase))
+                {
+                    psi.ArgumentList.Add($"--profile-directory={profileName}");
+                }
+                psi.ArgumentList.Add(passwordUrl);
+                Process.Start(psi);
             }
             catch { }
         }
 
         /// <summary>
-        /// After browser-assisted export, scans common locations for exported CSV files
-        /// and moves them into the backup directory with passphrase encryption.
+        /// Collects manually exported CSV files since `sessionStartTimeUtc`, parses them using RFC-4180
+        /// multi-line CSV logic, encrypts them into BrowserPasswords.dat, and shreds the plaintext CSVs
+        /// before Robocopy runs so plaintext passwords are never copied into the backup files tree.
         /// </summary>
-        public static int CollectAssistedExportCSVs(string backupDir, string passphrase, Action<string>? log = null)
+        public static int CollectAssistedExportCSVs(
+            string backupDir,
+            string passphrase,
+            Action<string>? log = null,
+            DateTime? sessionStartTimeUtc = null)
         {
             string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             string[] searchDirs = new[]
@@ -413,10 +461,13 @@ namespace ProfileShift.Core
                 "Chrome Passwords*.csv",
                 "Edge Passwords*.csv",
                 "Brave Passwords*.csv",
+                "Opera Passwords*.csv",
+                "Vivaldi Passwords*.csv",
+                "Arc Passwords*.csv",
             };
 
-            var collected = new List<string>();
-            var cutoffTime = DateTime.Now.AddMinutes(-30); // Only files created recently
+            var collected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            DateTime cutoffUtc = sessionStartTimeUtc ?? DateTime.UtcNow.AddMinutes(-30);
 
             foreach (var dir in searchDirs)
             {
@@ -429,7 +480,7 @@ namespace ProfileShift.Core
                         foreach (var file in Directory.GetFiles(dir, pattern))
                         {
                             var info = new FileInfo(file);
-                            if (info.CreationTime > cutoffTime && !collected.Contains(file))
+                            if (info.LastWriteTimeUtc >= cutoffUtc || info.CreationTimeUtc >= cutoffUtc)
                             {
                                 collected.Add(file);
                             }
@@ -441,27 +492,28 @@ namespace ProfileShift.Core
 
             if (collected.Count == 0)
             {
-                log?.Invoke("Browser Passwords: No exported CSV files found in Downloads/Desktop.");
+                log?.Invoke("[Warning] Browser Passwords: No exported CSV files found in Downloads/Desktop.");
                 return 0;
             }
 
-            // Read all CSVs, encrypt with passphrase
             var allEntries = new List<BrowserPasswordEntry>();
             foreach (var csvPath in collected)
             {
                 try
                 {
-                    var lines = File.ReadAllLines(csvPath);
-                    // Standard Chromium CSV format: name,url,username,password,note
-                    for (int i = 1; i < lines.Length; i++) // Skip header
+                    string content = File.ReadAllText(csvPath, Encoding.UTF8);
+                    var records = ParseCsvRecords(content);
+
+                    // Header: name,url,username,password,note
+                    for (int i = 1; i < records.Count; i++)
                     {
-                        var fields = ParseCsvLine(lines[i]);
-                        if (fields.Length >= 4)
+                        var fields = records[i];
+                        if (fields.Length >= 4 && (!string.IsNullOrEmpty(fields[1]) || !string.IsNullOrEmpty(fields[3])))
                         {
                             allEntries.Add(new BrowserPasswordEntry
                             {
                                 Browser = GuessSourceBrowser(csvPath),
-                                ProfileName = "Exported",
+                                ProfileName = "Default",
                                 Url = fields[1],
                                 Username = fields[2],
                                 Password = fields[3]
@@ -469,13 +521,12 @@ namespace ProfileShift.Core
                         }
                     }
 
-                    // Delete the plaintext CSV after collecting
-                    File.Delete(csvPath);
-                    log?.Invoke($"  Collected and removed: {Path.GetFileName(csvPath)}");
+                    PortableEncryption.SecureDeleteFile(csvPath);
+                    log?.Invoke($"  Collected and shredded: {Path.GetFileName(csvPath)}");
                 }
                 catch (Exception ex)
                 {
-                    log?.Invoke($"  Error reading CSV {Path.GetFileName(csvPath)}: {ex.Message}");
+                    log?.Invoke($"[Warning]   Error reading CSV {Path.GetFileName(csvPath)}: {ex.Message}");
                 }
             }
 
@@ -483,9 +534,16 @@ namespace ProfileShift.Core
             {
                 string json = JsonSerializer.Serialize(allEntries, new JsonSerializerOptions { WriteIndented = true });
                 byte[] jsonBytes = Encoding.UTF8.GetBytes(json);
-                PortableEncryption.EncryptToFile(jsonBytes, passphrase, Path.Combine(backupDir, "BrowserPasswords.dat"));
+                try
+                {
+                    PortableEncryption.EncryptToFile(jsonBytes, passphrase, Path.Combine(backupDir, "BrowserPasswords.dat"));
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(jsonBytes);
+                }
 
-                log?.Invoke($"Browser Passwords: Collected {allEntries.Count} passwords from {collected.Count} CSV file(s).");
+                log?.Invoke($"Browser Passwords: Collected & encrypted {allEntries.Count} passwords from {collected.Count} CSV file(s).");
             }
 
             return allEntries.Count;
@@ -493,98 +551,109 @@ namespace ProfileShift.Core
 
         // --- Restore / Import ---
 
-        /// <summary>
-        /// For restore: writes per-browser CSV files from the encrypted export
-        /// and opens each browser to its password import page.
-        /// </summary>
-        public static void ImportBrowserPasswords(string stagingDir, string passphrase, Action<string>? log = null)
+        public static BrowserPasswordImportResult ImportBrowserPasswords(
+            string stagingDir,
+            string passphrase,
+            Action<string>? log = null,
+            bool autoOpenBrowsers = true)
         {
+            var result = new BrowserPasswordImportResult();
             string importPath = Path.Combine(stagingDir, "BrowserPasswords.dat");
             if (!File.Exists(importPath))
             {
                 log?.Invoke("Browser Passwords: No export file found — skipping import.");
-                return;
+                return result;
             }
 
+            byte[]? jsonBytes = null;
             try
             {
-                byte[] jsonBytes = PortableEncryption.DecryptFromFile(importPath, passphrase);
+                jsonBytes = PortableEncryption.DecryptFromFile(importPath, passphrase);
                 string json = Encoding.UTF8.GetString(jsonBytes);
 
                 var allEntries = JsonSerializer.Deserialize<List<BrowserPasswordEntry>>(json);
                 if (allEntries == null || allEntries.Count == 0)
                 {
                     log?.Invoke("Browser Passwords: Export file was empty.");
-                    return;
+                    return result;
                 }
 
-                // Group by browser and write per-browser CSVs for import
-                var grouped = allEntries.GroupBy(e => e.Browser);
-                string tempDir = Path.Combine(Path.GetTempPath(), "ProfileShift_PasswordImport");
+                // Group by both Browser and ProfileName so multi-profile sets stay separate
+                var grouped = allEntries.GroupBy(e => (e.Browser, Profile: string.IsNullOrWhiteSpace(e.ProfileName) ? "Default" : e.ProfileName));
+                string tempDir = Path.Combine(Path.GetTempPath(), $"ProfileShift_PwImport_{Guid.NewGuid():N}");
                 Directory.CreateDirectory(tempDir);
+                result.TempCsvDirectory = tempDir;
 
                 foreach (var group in grouped)
                 {
-                    string csvPath = Path.Combine(tempDir, $"Passwords_{SanitizeFileName(group.Key)}.csv");
+                    string safeBrowser = PathSafety.SanitizeFileName(group.Key.Browser);
+                    string safeProfile = PathSafety.SanitizeFileName(group.Key.Profile);
+                    string csvPath = Path.Combine(tempDir, $"Passwords_{safeBrowser}_{safeProfile}.csv");
+
                     var sb = new StringBuilder();
                     sb.AppendLine("name,url,username,password,note");
 
                     foreach (var entry in group)
                     {
-                        string name = Uri.TryCreate(entry.Url, UriKind.Absolute, out var uri) ? uri.Host : entry.Url;
+                        string name = Uri.TryCreate(entry.Url, UriKind.Absolute, out var uri) && !string.IsNullOrWhiteSpace(uri.Host)
+                            ? uri.Host
+                            : entry.Url;
                         if (string.IsNullOrEmpty(name)) name = "Saved Password";
                         sb.AppendLine($"{EscapeCsv(name)},{EscapeCsv(entry.Url)},{EscapeCsv(entry.Username)},{EscapeCsv(entry.Password)},");
                     }
 
-                    File.WriteAllText(csvPath, sb.ToString());
-                    log?.Invoke($"  Created import CSV for {group.Key}: {group.Count()} passwords");
+                    File.WriteAllText(csvPath, sb.ToString(), Encoding.UTF8);
+                    result.GeneratedCsvFiles.Add(csvPath);
+                    log?.Invoke($"  Created import CSV for {group.Key.Browser} ({group.Key.Profile}): {group.Count()} passwords");
 
-                    // Try to open the browser to its password import/settings page
-                    string? exePath = FindBrowserExecutable(GetExeNameForBrowser(group.Key));
-                    if (exePath != null)
+                    if (autoOpenBrowsers)
                     {
-                        string passwordUrl = group.Key switch
+                        string? exePath = FindBrowserExecutable(GetExeNameForBrowser(group.Key.Browser));
+                        if (exePath != null)
                         {
-                            "Google Chrome"  => "chrome://settings/passwords",
-                            "Microsoft Edge" => "edge://settings/passwords",
-                            "Brave Browser"  => "brave://settings/passwords",
-                            "Vivaldi"        => "vivaldi://settings/passwords",
-                            "Opera"          => "opera://settings/passwords",
-                            _                => "about:settings"
-                        };
-
-                        try
-                        {
-                            Process.Start(new ProcessStartInfo
+                            string passwordUrl = GetPasswordSettingsUrl(group.Key.Browser, isImport: true);
+                            try
                             {
-                                FileName = exePath,
-                                Arguments = $"\"{passwordUrl}\"",
-                                UseShellExecute = false
-                            });
-                            log?.Invoke($"  Opened {group.Key} to password settings — import the CSV from: {csvPath}");
+                                var psi = new ProcessStartInfo
+                                {
+                                    FileName = exePath,
+                                    UseShellExecute = false
+                                };
+                                if (!group.Key.Browser.StartsWith("Opera", StringComparison.OrdinalIgnoreCase) &&
+                                    !group.Key.Profile.Equals("Exported", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    psi.ArgumentList.Add($"--profile-directory={group.Key.Profile}");
+                                }
+                                psi.ArgumentList.Add(passwordUrl);
+                                Process.Start(psi);
+                                log?.Invoke($"  Opened {group.Key.Browser} ({group.Key.Profile}) password settings — import CSV: {csvPath}");
+                            }
+                            catch { }
                         }
-                        catch { }
                     }
                 }
 
-                log?.Invoke($"Browser Passwords: {allEntries.Count} passwords ready for import. CSVs saved to: {tempDir}");
+                result.ImportedEntriesCount = allEntries.Count;
+                log?.Invoke($"Browser Passwords: {allEntries.Count} passwords ready for import in: {tempDir}");
             }
             catch (CryptographicException)
             {
-                log?.Invoke("Browser Passwords: Incorrect passphrase — cannot decrypt export file. Skipping.");
+                log?.Invoke("[Error] Browser Passwords: Incorrect passphrase — cannot decrypt export file. Skipping.");
             }
             catch (Exception ex)
             {
-                log?.Invoke($"Browser Passwords: Import error — {ex.Message}");
+                log?.Invoke($"[Error] Browser Passwords: Import error — {ex.Message}");
             }
+            finally
+            {
+                if (jsonBytes != null) CryptographicOperations.ZeroMemory(jsonBytes);
+            }
+
+            return result;
         }
 
         // --- Utility Methods ---
 
-        /// <summary>
-        /// Returns a list of detected Chromium browsers with password data,
-        /// for UI display purposes.
-        /// </summary>
         public static List<string> GetDetectedBrowsersWithPasswords(string userProfilePath)
         {
             var detected = new List<string>();
@@ -594,7 +663,7 @@ namespace ProfileShift.Core
                 if (!Directory.Exists(userDataPath))
                     continue;
 
-                var profiles = GetChromiumProfiles(userDataPath);
+                var profiles = GetChromiumProfiles(userDataPath, browser.SingleRootProfileSupported);
                 bool hasLoginData = profiles.Any(p => File.Exists(Path.Combine(p.Path, "Login Data")));
                 if (hasLoginData)
                     detected.Add(browser.Name);
@@ -602,9 +671,24 @@ namespace ProfileShift.Core
             return detected;
         }
 
+        private static string GetPasswordSettingsUrl(string browserName, bool isImport)
+        {
+            return browserName switch
+            {
+                "Google Chrome"  => isImport ? "chrome://password-manager/settings" : "chrome://password-manager/passwords",
+                "Microsoft Edge" => "edge://settings/passwords",
+                "Brave Browser"  => "brave://settings/passwords",
+                "Vivaldi"        => "vivaldi://settings/passwords",
+                "Opera"          => "opera://settings/passwords",
+                "Opera GX"       => "opera://settings/passwords",
+                "Arc"            => "chrome://password-manager/settings",
+                _                => "about:settings"
+            };
+        }
+
         private static string? FindBrowserExecutable(string exeName)
         {
-            // Check common installation paths
+            string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             string[] searchPaths = new[]
             {
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Google", "Chrome", "Application"),
@@ -613,9 +697,10 @@ namespace ProfileShift.Core
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Microsoft", "Edge", "Application"),
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "BraveSoftware", "Brave-Browser", "Application"),
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "BraveSoftware", "Brave-Browser", "Application"),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Vivaldi", "Application"),
+                Path.Combine(localApp, "Vivaldi", "Application"),
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Opera"),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Opera"),
+                Path.Combine(localApp, "Programs", "Opera"),
+                Path.Combine(localApp, "Programs", "Opera GX"),
             };
 
             foreach (var searchPath in searchPaths)
@@ -624,7 +709,6 @@ namespace ProfileShift.Core
                 if (File.Exists(fullPath))
                     return fullPath;
 
-                // Also check subdirectories (Chrome/Edge version folders)
                 if (Directory.Exists(searchPath))
                 {
                     try
@@ -652,6 +736,8 @@ namespace ProfileShift.Core
                 "Brave Browser"  => "brave.exe",
                 "Vivaldi"        => "vivaldi.exe",
                 "Opera"          => "opera.exe",
+                "Opera GX"       => "opera.exe",
+                "Arc"            => "Arc.exe",
                 _                => "chrome.exe"
             };
         }
@@ -663,43 +749,45 @@ namespace ProfileShift.Core
             if (fileName.Contains("edge")) return "Microsoft Edge";
             if (fileName.Contains("brave")) return "Brave Browser";
             if (fileName.Contains("vivaldi")) return "Vivaldi";
+            if (fileName.Contains("opera gx")) return "Opera GX";
             if (fileName.Contains("opera")) return "Opera";
-            return "Unknown Browser";
-        }
-
-        private static string SanitizeFileName(string name)
-        {
-            return string.Concat(name.Split(Path.GetInvalidFileNameChars()));
+            if (fileName.Contains("arc")) return "Arc";
+            return "Google Chrome";
         }
 
         private static string EscapeCsv(string value)
         {
-            if (value.Contains(',') || value.Contains('"') || value.Contains('\n'))
+            if (value.Contains(',') || value.Contains('"') || value.Contains('\n') || value.Contains('\r'))
                 return $"\"{value.Replace("\"", "\"\"")}\"";
             return value;
         }
 
         /// <summary>
-        /// Simple CSV line parser that handles quoted fields.
+        /// Full RFC-4180 compliant multi-line CSV parser so quoted fields containing embedded newlines
+        /// (such as password manager `note` columns) never break record parsing.
         /// </summary>
-        private static string[] ParseCsvLine(string line)
+        public static List<string[]> ParseCsvRecords(string csvContent)
         {
-            var fields = new List<string>();
-            bool inQuotes = false;
-            var current = new StringBuilder();
+            var records = new List<string[]>();
+            if (string.IsNullOrEmpty(csvContent))
+                return records;
 
-            for (int i = 0; i < line.Length; i++)
+            var currentRecord = new List<string>();
+            var currentField = new StringBuilder();
+            bool inQuotes = false;
+
+            for (int i = 0; i < csvContent.Length; i++)
             {
-                char c = line[i];
+                char c = csvContent[i];
 
                 if (inQuotes)
                 {
                     if (c == '"')
                     {
-                        if (i + 1 < line.Length && line[i + 1] == '"')
+                        if (i + 1 < csvContent.Length && csvContent[i + 1] == '"')
                         {
-                            current.Append('"');
-                            i++; // Skip escaped quote
+                            currentField.Append('"');
+                            i++;
                         }
                         else
                         {
@@ -708,7 +796,7 @@ namespace ProfileShift.Core
                     }
                     else
                     {
-                        current.Append(c);
+                        currentField.Append(c);
                     }
                 }
                 else
@@ -719,18 +807,36 @@ namespace ProfileShift.Core
                     }
                     else if (c == ',')
                     {
-                        fields.Add(current.ToString());
-                        current.Clear();
+                        currentRecord.Add(currentField.ToString());
+                        currentField.Clear();
+                    }
+                    else if (c == '\r' || c == '\n')
+                    {
+                        if (c == '\r' && i + 1 < csvContent.Length && csvContent[i + 1] == '\n')
+                            i++;
+
+                        currentRecord.Add(currentField.ToString());
+                        currentField.Clear();
+                        if (currentRecord.Count > 1 || !string.IsNullOrEmpty(currentRecord[0]))
+                        {
+                            records.Add(currentRecord.ToArray());
+                        }
+                        currentRecord.Clear();
                     }
                     else
                     {
-                        current.Append(c);
+                        currentField.Append(c);
                     }
                 }
             }
 
-            fields.Add(current.ToString());
-            return fields.ToArray();
+            if (currentField.Length > 0 || currentRecord.Count > 0)
+            {
+                currentRecord.Add(currentField.ToString());
+                records.Add(currentRecord.ToArray());
+            }
+
+            return records;
         }
     }
 }

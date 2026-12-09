@@ -14,6 +14,7 @@ namespace ProfileShift.Core
 
         public static readonly string[] DefaultExcludedDirectories = new[]
         {
+            "OneDrive*", "SharePoint*", "Dropbox*", "Google Drive*",
             "node_modules", ".git", "Cache", "GPUCache", "Crashpad", "Code Cache", "temp", "tmp",
             "ProfileShift_Backup*", "System_ProfileShift_Staging*", "$Windows.~BT", "$Windows.~WS", "$WinREAgent", "Recovery"
         };
@@ -30,10 +31,20 @@ namespace ProfileShift.Core
             }
 
             string ext = Path.GetExtension(filePath).ToLowerInvariant();
-            var extensions = customExtensions ?? DefaultExcludedExtensions;
-            if (extensions.Contains(ext, StringComparer.OrdinalIgnoreCase))
-            {
+            if (string.IsNullOrEmpty(ext)) return false;
+
+            if (DefaultExcludedExtensions.Contains(ext, StringComparer.OrdinalIgnoreCase))
                 return true;
+
+            if (customExtensions != null)
+            {
+                foreach (var customExt in customExtensions)
+                {
+                    if (string.IsNullOrWhiteSpace(customExt)) continue;
+                    string normalized = customExt.StartsWith('.') ? customExt : "." + customExt;
+                    if (string.Equals(ext, normalized, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
             }
 
             return false;
@@ -43,7 +54,7 @@ namespace ProfileShift.Core
         {
             if (string.IsNullOrWhiteSpace(dirPath)) return true;
 
-            string dirName = Path.GetFileName(dirPath);
+            string dirName = Path.GetFileName(dirPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
 
             foreach (var pattern in DefaultExcludedDirectories)
             {
@@ -116,4 +127,3 @@ namespace ProfileShift.Core
         }
     }
 }
-
