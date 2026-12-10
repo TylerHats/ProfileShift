@@ -6,7 +6,7 @@
   <h3>Portable, Single-File Windows User Profile, Settings &amp; Encrypted Credential Migration Utility</h3>
 
   <p>
-    <a href="https://github.com/TylerHats/ProfileShift/releases/latest"><img src="https://img.shields.io/badge/Release-v1.5.0-10B981?style=flat-square&labelColor=11161F&logo=github" alt="Release v1.5.0" /></a>
+    <a href="https://github.com/TylerHats/ProfileShift/releases/latest"><img src="https://img.shields.io/badge/Release-v1.5.1-10B981?style=flat-square&labelColor=11161F&logo=github" alt="Release v1.5.1" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-2563EB?style=flat-square&labelColor=11161F&logo=windows" alt="Windows 10 / 11 x64" />
     <img src="https://img.shields.io/badge/Runtime-.NET%208%20WPF%20Single--File-38BDF8?style=flat-square&labelColor=11161F&logo=dotnet" alt=".NET 8 WPF Single-File" />
     <img src="https://img.shields.io/badge/Encryption-AES--256--GCM-6366F1?style=flat-square&labelColor=11161F" alt="AES-256-GCM" />

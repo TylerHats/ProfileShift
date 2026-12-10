@@ -101,7 +101,7 @@ assert 'level="asInvoker"' in manifest_txt, "Expected asInvoker execution level"
 
 assert versions, "Missing RT_VERSION"
 ver_txt = versions[0].decode("utf-16le", "ignore")
-for required in ("TylerHats", "Hat's ProfileShift", "Portable Windows User Profile Migration Utility", "1.5.0"):
+for required in ("TylerHats", "Hat's ProfileShift", "Portable Windows User Profile Migration Utility", "1.5.1"):
     assert required in ver_txt, f"Missing '{required}' in RT_VERSION"
 
 assert icon_groups, "Missing RT_GROUP_ICON"
@@ -109,7 +109,7 @@ assert b"\x89PNG" in rsrc, "Missing high-DPI 256px PNG icon layer in .rsrc"
 
 print(f"    Size        : {len(data) / (1024 * 1024):.2f} MB ({len(data):,} bytes)")
 print(f"    Manifest    : Verified (TylerHats.ProfileShift, asInvoker, PerMonitorV2, longPathAware)")
-print(f"    VersionInfo : Verified (TylerHats / Hat's ProfileShift v1.5.0)")
+print(f"    VersionInfo : Verified (TylerHats / Hat's ProfileShift v1.5.1)")
 print(f"    Icon Layers : Verified (RT_GROUP_ICON + 256x256 PNG present)")
 PYEOF
 
