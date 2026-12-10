@@ -125,7 +125,7 @@ namespace ProfileShift
 
         private static async Task<int> RunCliAsync(List<string> args)
         {
-            Console.WriteLine("=== ProfileShift v1.5.0 CLI Engine ===");
+            Console.WriteLine("=== ProfileShift v1.5.1 CLI Engine ===");
 
             string configPath = GetArgValue(args, "--config");
             string destPath = GetArgValue(args, "--dest");
