@@ -130,6 +130,7 @@ echo YourStrongPassphrase | ProfileShift.exe --restore --src "E:\Backups\Profile
 | `--verify-integrity` / `--dry-run` | Generate/verify `Manifest.sha256` or simulate backup with Robocopy `/L` |
 | `--export-credentials` / `--export-browser-passwords` | Export Credential Manager/Vault and native Chromium passwords in CLI mode |
 | `--passphrase-stdin` / `PROFILESHIFT_PASSPHRASE` | Supply vault passphrase securely without exposing it in CLI arguments |
+| `--passphrase <value>` | Also accepted, but discouraged: the passphrase is visible in the process command line (a warning is printed) |
 | `--allow-hooks` | Explicitly authorize running `preBackupHookScript` / `postRestoreHookScript` |
 | `--silent` | Run non-interactively in headless mode |
 
@@ -204,7 +205,7 @@ Both helper scripts perform a clean Release single-file publish with native extr
 ```bash
 # Clone the repository
 git clone https://github.com/TylerHats/ProfileShift.git
-cd UserMoveTool
+cd ProfileShift
 
 # Restore dependencies
 dotnet restore ProfileShift.csproj
