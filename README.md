@@ -7,10 +7,10 @@
 
   <p>
     <a href="https://github.com/TylerHats/ProfileShift/releases/latest"><img src="https://img.shields.io/badge/Release-v1.5.1-10B981?style=flat-square&labelColor=11161F&logo=github" alt="Release v1.5.1" /></a>
+    <a href="https://github.com/TylerHats/ProfileShift/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/TylerHats/ProfileShift/build.yml?branch=main&style=flat-square&labelColor=11161F&label=Build&logo=github" alt="Build status" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/TylerHats/ProfileShift?style=flat-square&labelColor=11161F&label=License&color=F59E0B" alt="License" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-2563EB?style=flat-square&labelColor=11161F&logo=windows" alt="Windows 10 / 11 x64" />
     <img src="https://img.shields.io/badge/Runtime-.NET%208%20WPF%20Single--File-38BDF8?style=flat-square&labelColor=11161F&logo=dotnet" alt=".NET 8 WPF Single-File" />
-    <img src="https://img.shields.io/badge/Encryption-AES--256--GCM-6366F1?style=flat-square&labelColor=11161F" alt="AES-256-GCM" />
-    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square&labelColor=11161F" alt="License MIT" /></a>
   </p>
 </div>
 
@@ -222,4 +222,4 @@ Published binary path: `bin/Release/net8.0-windows10.0.19041.0/win-x64/publish/P
 
 ## 📄 License
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [GNU General Public License v3.0 (GPL-3.0)](LICENSE).
