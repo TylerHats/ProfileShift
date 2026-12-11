@@ -6,7 +6,7 @@
   <h3>Portable, Single-File Windows User Profile, Settings &amp; Encrypted Credential Migration Utility</h3>
 
   <p>
-    <a href="https://github.com/TylerHats/ProfileShift/releases/latest"><img src="https://img.shields.io/badge/Release-v1.5.1-10B981?style=flat-square&labelColor=11161F&logo=github" alt="Release v1.5.1" /></a>
+    <a href="https://github.com/TylerHats/ProfileShift/releases/latest"><img src="https://img.shields.io/github/v/release/TylerHats/ProfileShift?style=flat-square&labelColor=11161F&label=Release&color=10B981&logo=github" alt="Latest release" /></a>
     <a href="https://github.com/TylerHats/ProfileShift/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/TylerHats/ProfileShift/build.yml?branch=main&style=flat-square&labelColor=11161F&label=Build&logo=github" alt="Build status" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/github/license/TylerHats/ProfileShift?style=flat-square&labelColor=11161F&label=License&color=F59E0B" alt="License" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-2563EB?style=flat-square&labelColor=11161F&logo=windows" alt="Windows 10 / 11 x64" />
