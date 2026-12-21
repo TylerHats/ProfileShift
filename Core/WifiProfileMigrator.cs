@@ -18,6 +18,13 @@ namespace ProfileShift.Core
     {
         public static bool ExportWifiProfiles(string outputFolder, string passphrase = "", string? encryptedOutputDir = null, Action<string>? log = null)
         {
+            // Never export plaintext Wi-Fi PSKs (key=clear) unencrypted by default
+            if (string.IsNullOrEmpty(passphrase) || string.IsNullOrWhiteSpace(encryptedOutputDir))
+            {
+                log?.Invoke("[Warning] Wi-Fi Profiles: Skipping Wi-Fi key export because no vault passphrase was provided (plaintext key=clear export is disabled; supply a passphrase to export encrypted WifiProfiles.dat).");
+                return false;
+            }
+
             string tempExportDir = Path.Combine(Path.GetTempPath(), $"ProfileShift_WiFi_{Guid.NewGuid():N}");
 
             try
@@ -41,44 +48,30 @@ namespace ProfileShift.Core
                     return false;
                 }
 
-                if (!string.IsNullOrEmpty(passphrase) && !string.IsNullOrWhiteSpace(encryptedOutputDir))
-                {
-                    var entries = new List<WifiProfileEntry>();
-                    foreach (var xmlFile in xmlFiles)
-                    {
-                        entries.Add(new WifiProfileEntry
-                        {
-                            FileName = Path.GetFileName(xmlFile),
-                            XmlContent = File.ReadAllText(xmlFile, Encoding.UTF8)
-                        });
-                    }
-
-                    string json = JsonSerializer.Serialize(entries, new JsonSerializerOptions { WriteIndented = true });
-                    byte[] jsonBytes = Encoding.UTF8.GetBytes(json);
-                    try
-                    {
-                        string vaultPath = Path.Combine(encryptedOutputDir, "WifiProfiles.dat");
-                        PortableEncryption.EncryptToFile(jsonBytes, passphrase, vaultPath);
-                    }
-                    finally
-                    {
-                        CryptographicOperations.ZeroMemory(jsonBytes);
-                    }
-
-                    log?.Invoke($"Wi-Fi Profiles: Exported {entries.Count} profile(s) into encrypted vault (WifiProfiles.dat).");
-                    return true;
-                }
-
-                // Fallback when no passphrase is supplied: save XML files directly and warn
-                Directory.CreateDirectory(outputFolder);
+                var entries = new List<WifiProfileEntry>();
                 foreach (var xmlFile in xmlFiles)
                 {
-                    string safeName = PathSafety.SanitizeFileName(Path.GetFileName(xmlFile), "wifi.xml");
-                    File.Copy(xmlFile, Path.Combine(outputFolder, safeName), true);
+                    entries.Add(new WifiProfileEntry
+                    {
+                        FileName = Path.GetFileName(xmlFile),
+                        XmlContent = File.ReadAllText(xmlFile, Encoding.UTF8)
+                    });
                 }
 
-                log?.Invoke($"[Warning] Wi-Fi Profiles: Exported {xmlFiles.Length} profile(s) unencrypted (set a credential passphrase to encrypt Wi-Fi keys).");
-                return false;
+                string json = JsonSerializer.Serialize(entries, new JsonSerializerOptions { WriteIndented = true });
+                byte[] jsonBytes = Encoding.UTF8.GetBytes(json);
+                try
+                {
+                    string vaultPath = Path.Combine(encryptedOutputDir, "WifiProfiles.dat");
+                    PortableEncryption.EncryptToFile(jsonBytes, passphrase, vaultPath);
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(jsonBytes);
+                }
+
+                log?.Invoke($"Wi-Fi Profiles: Exported {entries.Count} profile(s) into encrypted vault (WifiProfiles.dat).");
+                return true;
             }
             catch (Exception ex)
             {

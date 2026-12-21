@@ -3,11 +3,13 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 using Microsoft.Win32;
@@ -443,6 +445,33 @@ namespace ProfileShift.UI
             };
             if (dlg.ShowDialog() != true) return;
 
+            var selectedUsers = _userProfiles.Where(u => u.IsSelected).ToList();
+            var checkedBrowserNames = new HashSet<string>(
+                _browserOptions.Where(b => b.IsSelected).Select(b => b.Name),
+                StringComparer.OrdinalIgnoreCase);
+
+            var userSelections = new Dictionary<string, UserSelection>(StringComparer.OrdinalIgnoreCase);
+            foreach (var u in selectedUsers)
+            {
+                var uFolders = _customUserFolders != null && _customUserFolders.TryGetValue(u.Username, out var cf)
+                    ? new List<string>(cf)
+                    : FolderScanner.GetUserSelectableFolders(u.ProfilePath);
+                var uExcluded = _customUserExcludedFolders != null && _customUserExcludedFolders.TryGetValue(u.Username, out var ce)
+                    ? new List<string>(ce)
+                    : new List<string>();
+                var uBrowsers = BrowserDetector.GetAvailableBrowsers(u.ProfilePath)
+                    .Where(b => b.IsInstalled && checkedBrowserNames.Contains(b.Name))
+                    .Select(b => b.RelativePath)
+                    .ToList();
+
+                userSelections[u.Username] = new UserSelection
+                {
+                    Folders = uFolders,
+                    ExcludedFolders = uExcluded,
+                    Browsers = uBrowsers
+                };
+            }
+
             var cfg = new MigrationConfig
             {
                 RobocopyThreads = ParseInt(TxtRobocopyThreads.Text, 16),
@@ -455,14 +484,16 @@ namespace ProfileShift.UI
                 IncludeSettings = ChkSettings.IsChecked == true,
                 IncludePowerApps = ChkPowerApps.IsChecked == true,
                 IncludeSoftwareInventory = ChkSoftware.IsChecked == true,
+                ExportWingetList = ChkSoftware.IsChecked == true,
                 VerifyIntegrity = ChkIntegrity.IsChecked == true,
                 DifferentialMode = ChkDifferential.IsChecked == true,
                 CompressBackup = ChkCompress.IsChecked == true,
                 UseVss = ChkVss.IsChecked == true,
                 IncludeDrivers = ChkDrivers.IsChecked == true,
-                SelectedUsers = _userProfiles.Where(u => u.IsSelected).Select(u => u.Username).ToList(),
+                SelectedUsers = selectedUsers.Select(u => u.Username).ToList(),
                 SelectedRootFolders = _customRootFolders ?? new List<string>(),
-                ExcludedRootFolders = _customExcludedRootFolders ?? new List<string>()
+                ExcludedRootFolders = _customExcludedRootFolders ?? new List<string>(),
+                UserSelections = userSelections
             };
 
             if (dlg.FileName.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
@@ -511,8 +542,52 @@ namespace ProfileShift.UI
                         up.IsSelected = wanted.Contains(up.Username);
                 }
 
-                if (cfg.SelectedRootFolders.Count > 0) _customRootFolders = new List<string>(cfg.SelectedRootFolders);
-                if (cfg.ExcludedRootFolders.Count > 0) _customExcludedRootFolders = new List<string>(cfg.ExcludedRootFolders);
+                // Refresh available browsers for the newly selected users before applying per-user browser selections
+                LoadDetectedBrowsersForUi();
+
+                _customRootFolders = cfg.SelectedRootFolders.Count > 0 ? new List<string>(cfg.SelectedRootFolders) : null;
+                _customExcludedRootFolders = cfg.ExcludedRootFolders.Count > 0 ? new List<string>(cfg.ExcludedRootFolders) : null;
+
+                var loadedUserFolders = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+                var loadedUserExcluded = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+                var selectedBrowserRelPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                bool hasExplicitBrowserSelection = false;
+
+                var activeSelectedUsers = _userProfiles.Where(u => u.IsSelected).ToList();
+                var selectionTargets = activeSelectedUsers.Count > 0
+                    ? activeSelectedUsers.Select(u => u.Username).ToList()
+                    : cfg.UserSelections.Keys.ToList();
+
+                foreach (var username in selectionTargets)
+                {
+                    if (!cfg.TryGetUserSelection(username, out var sel) || sel == null)
+                        continue;
+
+                    if (sel.Folders != null && sel.Folders.Count > 0)
+                        loadedUserFolders[username] = new List<string>(sel.Folders);
+                    if (sel.ExcludedFolders != null && sel.ExcludedFolders.Count > 0)
+                        loadedUserExcluded[username] = new List<string>(sel.ExcludedFolders);
+                    if (sel.Browsers != null)
+                    {
+                        hasExplicitBrowserSelection = true;
+                        foreach (var relPath in sel.Browsers)
+                        {
+                            if (!string.IsNullOrWhiteSpace(relPath))
+                                selectedBrowserRelPaths.Add(relPath);
+                        }
+                    }
+                }
+
+                _customUserFolders = loadedUserFolders.Count > 0 ? loadedUserFolders : null;
+                _customUserExcludedFolders = loadedUserExcluded.Count > 0 ? loadedUserExcluded : null;
+
+                if (hasExplicitBrowserSelection && (selectedBrowserRelPaths.Count > 0 || cfg.IncludeBrowsers))
+                {
+                    foreach (var b in _browserOptions)
+                    {
+                        b.IsSelected = selectedBrowserRelPaths.Contains(b.RelativePath);
+                    }
+                }
 
                 UpdateUacShieldVisibility();
                 ScheduleLiveEstimate();
@@ -545,9 +620,65 @@ namespace ProfileShift.UI
             {
                 if (File.Exists(path) && path.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
                 {
-                    LblRestoreCredentialInfo.Text = "Compressed .zip backup archive selected — will verify/extract automatically on restore.";
-                    LblRestoreCredentialInfo.Visibility = Visibility.Visible;
-                    UpdateUacShieldVisibility();
+                    using var archive = ZipFile.OpenRead(path);
+                    var entryNames = new List<string>(archive.Entries.Count);
+                    var entryLookup = new Dictionary<string, ZipArchiveEntry>(StringComparer.OrdinalIgnoreCase);
+
+                    foreach (var entry in archive.Entries)
+                    {
+                        string norm = entry.FullName.Replace('\\', '/').TrimStart('/');
+                        if (string.IsNullOrEmpty(norm)) continue;
+                        entryNames.Add(norm);
+                        if (!string.IsNullOrEmpty(entry.Name))
+                            entryLookup[norm] = entry;
+                    }
+
+                    ZipArchiveEntry? cfgEntry = null;
+                    bool isYaml = false;
+                    if (entryLookup.TryGetValue("Migration.json", out var jsonEntry))
+                    {
+                        cfgEntry = jsonEntry;
+                    }
+                    else if (entryLookup.TryGetValue("Migration.yaml", out var yamlEntry))
+                    {
+                        cfgEntry = yamlEntry;
+                        isYaml = true;
+                    }
+
+                    if (cfgEntry == null)
+                    {
+                        LblRestoreCredentialInfo.Text = "Compressed .zip selected, but no Migration.json or Migration.yaml was found at the archive root.";
+                        LblRestoreCredentialInfo.Visibility = Visibility.Visible;
+                        UpdateUacShieldVisibility();
+                        return;
+                    }
+
+                    string cfgText;
+                    using (var stream = cfgEntry.Open())
+                    using (var reader = new StreamReader(stream))
+                    {
+                        cfgText = reader.ReadToEnd();
+                    }
+
+                    MigrationConfig? zipConfig = isYaml
+                        ? ConfigManager.LoadConfigYamlFromString(cfgText)
+                        : ConfigManager.LoadConfigJsonFromString(cfgText);
+                    if (zipConfig == null)
+                    {
+                        LblRestoreCredentialInfo.Text = "Failed to parse Migration configuration inside .zip archive.";
+                        LblRestoreCredentialInfo.Visibility = Visibility.Visible;
+                        UpdateUacShieldVisibility();
+                        return;
+                    }
+
+                    bool hasCred = entryLookup.ContainsKey("CredentialManager.dat");
+                    bool hasBrowserPw = entryLookup.ContainsKey("BrowserPasswords.dat");
+                    bool hasWifiDat = entryLookup.ContainsKey("WifiProfiles.dat");
+                    bool hasManifest = entryLookup.ContainsKey(IntegrityVerifier.ManifestFileName);
+                    bool hasDrivers = entryNames.Any(n => n.StartsWith("ExportedDrivers/", StringComparison.OrdinalIgnoreCase));
+                    bool hasMachineTasks = RestoreEngine.HasMachineWideRestoreTasksFromPaths(entryNames, zipConfig);
+
+                    PopulateRestoreUiFromInspection(zipConfig, hasCred, hasBrowserPw, hasWifiDat, hasManifest, hasDrivers, hasMachineTasks, isZipArchive: true);
                     return;
                 }
 
@@ -565,56 +696,82 @@ namespace ProfileShift.UI
                 MigrationConfig? config = ConfigManager.LoadAutoConfig(cfgPath);
                 if (config == null) return;
 
-                string currentUser = Environment.UserName;
-                foreach (var srcUser in config.SelectedUsers)
-                {
-                    string mappedTarget = config.UserNameMapping.TryGetValue(srcUser, out var m) && !string.IsNullOrWhiteSpace(m)
-                        ? m
-                        : (AvailableTargetUsernames.Any(a => string.Equals(a, srcUser, StringComparison.OrdinalIgnoreCase)) ? srcUser : currentUser);
-
-                    _restoreUsers.Add(new RestoreUserMappingItem
-                    {
-                        SourceUsername = srcUser,
-                        TargetUsername = mappedTarget,
-                        IsSelected = true
-                    });
-                }
-
-                var credInfo = new List<string>();
-                if (File.Exists(Path.Combine(path, "CredentialManager.dat"))) credInfo.Add("✓ Credential Manager & Vault");
-                if (File.Exists(Path.Combine(path, "BrowserPasswords.dat"))) credInfo.Add("✓ Browser Passwords");
-                if (File.Exists(Path.Combine(path, "WifiProfiles.dat"))) credInfo.Add("✓ Encrypted Wi-Fi Keys");
-                if (File.Exists(Path.Combine(path, IntegrityVerifier.ManifestFileName)))
-                {
-                    credInfo.Add("✓ SHA-256 Manifest");
-                    ChkVerifyIntegrityOnRestore.IsChecked = true;
-                }
-
-                if (Directory.Exists(Path.Combine(path, "ExportedDrivers")))
-                {
-                    ChkIncludeDriversOnRestore.Visibility = Visibility.Visible;
-                }
-
-                if (!string.IsNullOrWhiteSpace(config.PostRestoreHookScript))
-                {
-                    ChkAllowPostRestoreHook.Content = $"Run Post-Restore Hook: {Path.GetFileName(config.PostRestoreHookScript)}";
-                    ChkAllowPostRestoreHook.Visibility = Visibility.Visible;
-                }
-
-                if (credInfo.Count > 0)
-                {
-                    LblRestoreCredentialInfo.Text = "Backup includes: " + string.Join(", ", credInfo);
-                    LblRestoreCredentialInfo.Visibility = Visibility.Visible;
-                }
-
-                _restoreBackupHasMachineAdminTasks = RestoreEngine.HasMachineWideRestoreTasks(path, config);
-
-                UpdateUacShieldVisibility();
+                PopulateRestoreUiFromInspection(
+                    config,
+                    File.Exists(Path.Combine(path, "CredentialManager.dat")),
+                    File.Exists(Path.Combine(path, "BrowserPasswords.dat")),
+                    File.Exists(Path.Combine(path, "WifiProfiles.dat")),
+                    File.Exists(Path.Combine(path, IntegrityVerifier.ManifestFileName)),
+                    Directory.Exists(Path.Combine(path, "ExportedDrivers")),
+                    RestoreEngine.HasMachineWideRestoreTasks(path, config),
+                    isZipArchive: false);
             }
             catch (Exception ex)
             {
                 Log($"[Warning] Could not inspect backup config: {ex.Message}");
             }
+        }
+
+        private void PopulateRestoreUiFromInspection(
+            MigrationConfig config,
+            bool hasCredManager,
+            bool hasBrowserPw,
+            bool hasWifiDat,
+            bool hasManifest,
+            bool hasDrivers,
+            bool hasMachineAdminTasks,
+            bool isZipArchive)
+        {
+            string currentUser = Environment.UserName;
+            foreach (var srcUser in config.SelectedUsers)
+            {
+                string mappedTarget = config.UserNameMapping.TryGetValue(srcUser, out var m) && !string.IsNullOrWhiteSpace(m)
+                    ? m
+                    : (AvailableTargetUsernames.Any(a => string.Equals(a, srcUser, StringComparison.OrdinalIgnoreCase)) ? srcUser : currentUser);
+
+                _restoreUsers.Add(new RestoreUserMappingItem
+                {
+                    SourceUsername = srcUser,
+                    TargetUsername = mappedTarget,
+                    IsSelected = true
+                });
+            }
+
+            var credInfo = new List<string>();
+            if (hasCredManager) credInfo.Add("✓ Credential Manager & Vault");
+            if (hasBrowserPw) credInfo.Add("✓ Browser Passwords");
+            if (hasWifiDat) credInfo.Add("✓ Encrypted Wi-Fi Keys");
+            if (hasManifest)
+            {
+                credInfo.Add("✓ SHA-256 Manifest");
+                ChkVerifyIntegrityOnRestore.IsChecked = true;
+            }
+
+            if (hasDrivers)
+            {
+                ChkIncludeDriversOnRestore.Visibility = Visibility.Visible;
+            }
+
+            if (!string.IsNullOrWhiteSpace(config.PostRestoreHookScript))
+            {
+                ChkAllowPostRestoreHook.Content = $"Run Post-Restore Hook: {Path.GetFileName(config.PostRestoreHookScript)}";
+                ChkAllowPostRestoreHook.Visibility = Visibility.Visible;
+            }
+
+            if (credInfo.Count > 0)
+            {
+                string prefix = isZipArchive ? "Archive includes: " : "Backup includes: ";
+                LblRestoreCredentialInfo.Text = prefix + string.Join(", ", credInfo);
+                LblRestoreCredentialInfo.Visibility = Visibility.Visible;
+            }
+            else if (isZipArchive)
+            {
+                LblRestoreCredentialInfo.Text = "Compressed .zip backup archive loaded — will extract automatically on restore.";
+                LblRestoreCredentialInfo.Visibility = Visibility.Visible;
+            }
+
+            _restoreBackupHasMachineAdminTasks = hasMachineAdminTasks;
+            UpdateUacShieldVisibility();
         }
 
         // --- Folder Customizer ---
@@ -996,7 +1153,7 @@ namespace ProfileShift.UI
                     MigrationConfig? loadedCfg = File.Exists(cfgPath) ? ConfigManager.LoadAutoConfig(cfgPath) : null;
 
                     var selectedMappings = _restoreUsers.Where(u => u.IsSelected).ToList();
-                    var selectedSourceUsers = selectedMappings.Count > 0
+                    var selectedSourceUsers = _restoreUsers.Count > 0
                         ? selectedMappings.Select(m => m.SourceUsername).ToList()
                         : (loadedCfg?.SelectedUsers ?? new List<string>());
 
@@ -1045,7 +1202,8 @@ namespace ProfileShift.UI
                         var res = await _restoreEngine.RunImmediateActiveUserRestoreAsync(
                             options,
                             () => Dispatcher.Invoke(() => { try { Activate(); } catch { } }),
-                            fn => Dispatcher.InvokeAsync(fn).Task.Unwrap());
+                            fn => Dispatcher.InvokeAsync(fn).Task.Unwrap(),
+                            () => Dispatcher.Invoke(() => new WindowInteropHelper(this).EnsureHandle()));
 
                         if (res.PasswordImportResult != null && !string.IsNullOrEmpty(res.PasswordImportResult.TempCsvDirectory))
                         {

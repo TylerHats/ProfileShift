@@ -25,6 +25,12 @@ namespace ProfileShift.Core
         {
             if (!File.Exists(filePath)) return null;
             string json = File.ReadAllText(filePath);
+            return LoadConfigJsonFromString(json);
+        }
+
+        public static MigrationConfig? LoadConfigJsonFromString(string json)
+        {
+            if (string.IsNullOrWhiteSpace(json)) return null;
             return JsonSerializer.Deserialize<MigrationConfig>(json, JsonOptions);
         }
 
@@ -41,6 +47,12 @@ namespace ProfileShift.Core
         {
             if (!File.Exists(filePath)) return null;
             string yaml = File.ReadAllText(filePath);
+            return LoadConfigYamlFromString(yaml);
+        }
+
+        public static MigrationConfig? LoadConfigYamlFromString(string yaml)
+        {
+            if (string.IsNullOrWhiteSpace(yaml)) return null;
             var deserializer = new DeserializerBuilder()
                 .WithNamingConvention(CamelCaseNamingConvention.Instance)
                 .IgnoreUnmatchedProperties()

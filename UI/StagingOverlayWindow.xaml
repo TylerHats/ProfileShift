@@ -6,7 +6,7 @@
         Background="#005A9E" Cursor="Wait">
     <Grid>
         <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" Margin="20">
-            <TextBlock Text="Setting things up for you..." 
+            <TextBlock x:Name="TitleLabel" Text="Setting things up for you..." 
                        FontSize="36" FontFamily="Segoe UI Light" Foreground="White" 
                        HorizontalAlignment="Center" Margin="0,0,0,20"/>
             <TextBlock x:Name="StatusLabel" Text="Please wait while ProfileShift integrates your profile. This might take a few minutes." 

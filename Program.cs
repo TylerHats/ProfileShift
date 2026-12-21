@@ -103,10 +103,23 @@ namespace ProfileShift
                     return;
                 }
 
-                if (argList.Contains("--silent") || argList.Contains("--backup") || argList.Contains("--restore") || argList.Contains("--restore-now"))
+                if (argList.Contains("--silent") ||
+                    argList.Contains("--backup") ||
+                    argList.Contains("--restore") ||
+                    argList.Contains("--restore-now") ||
+                    argList.Contains("--export-credentials") ||
+                    argList.Contains("--export-browser-passwords"))
                 {
-                    int cliExit = RunCliAsync(argList).GetAwaiter().GetResult();
-                    Environment.Exit(cliExit);
+                    try
+                    {
+                        int cliExit = RunCliAsync(argList).GetAwaiter().GetResult();
+                        Environment.Exit(cliExit);
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.Error.WriteLine($"Error: {ex.Message}");
+                        Environment.Exit(1);
+                    }
                     return;
                 }
             }
@@ -149,6 +162,16 @@ namespace ProfileShift
                         return 1;
                     }
                     config = ConfigManager.LoadAutoConfig(configPath);
+                }
+
+                bool exportCreds = args.Contains("--export-credentials");
+                bool exportBrowserPw = args.Contains("--export-browser-passwords");
+                bool dryRun = args.Contains("--dry-run") || (config?.DryRun ?? false);
+
+                if ((exportCreds || exportBrowserPw) && !dryRun && string.IsNullOrEmpty(passphrase))
+                {
+                    Console.Error.WriteLine("Error: A vault passphrase is required when using --export-credentials or --export-browser-passwords. Provide one via --passphrase-stdin, PROFILESHIFT_PASSPHRASE, or --passphrase.");
+                    return 1;
                 }
 
                 var allLocalUsers = UserDetection.GetLocalUserProfiles();
@@ -215,14 +238,14 @@ namespace ProfileShift
                     CompressBackup = args.Contains("--compress") || (config?.CompressBackup ?? false),
                     UseVss = args.Contains("--vss") || (config?.UseVss ?? false),
                     IncludeDrivers = args.Contains("--include-drivers") || (config?.IncludeDrivers ?? false),
-                    DryRun = args.Contains("--dry-run") || (config?.DryRun ?? false),
+                    DryRun = dryRun,
                     RobocopyThreads = config?.RobocopyThreads ?? 16,
                     RobocopyInterPacketGapMs = config?.RobocopyInterPacketGapMs ?? 0,
                     PreBackupHookScript = config?.PreBackupHookScript ?? string.Empty,
                     PostRestoreHookScript = config?.PostRestoreHookScript ?? string.Empty,
                     AllowHooks = args.Contains("--allow-hooks"),
-                    ExportCredentialManager = args.Contains("--export-credentials"),
-                    ExportBrowserPasswords = args.Contains("--export-browser-passwords"),
+                    ExportCredentialManager = exportCreds,
+                    ExportBrowserPasswords = exportBrowserPw,
                     BrowserPasswordMode = "native",
                     CredentialPassphrase = passphrase,
                     CustomExcludedExtensions = config?.CustomExcludedExtensions ?? new List<string>(),

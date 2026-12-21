@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Security;
 using System.Threading;
 using System.Threading.Tasks;
@@ -62,6 +63,7 @@ namespace ProfileShift.Core
             RestoreOptions options,
             Action? activateForegroundWindow = null,
             Func<Func<Task<bool>>, Task<bool>>? runOnUiThreadAsync = null,
+            Func<IntPtr>? getOwnerWindowHandle = null,
             CancellationToken ct = default)
         {
             var result = new RestoreRunResult();
@@ -178,7 +180,7 @@ namespace ProfileShift.Core
                 {
                     OnLog("Restoring taskbar pins in saved order...");
                     result.TaskbarResult = await TaskbarPinMigrator.RestoreTaskbarPinsAsync(
-                        uSelection.TaskbarPins, sourceUser, targetProfile, resolvedSrc, msg => OnLog(msg), activateForegroundWindow, runOnUiThreadAsync).ConfigureAwait(false);
+                        uSelection.TaskbarPins, sourceUser, targetProfile, resolvedSrc, msg => OnLog(msg), activateForegroundWindow, runOnUiThreadAsync, getOwnerWindowHandle).ConfigureAwait(false);
                 }
 
                 // 6. Desktop HTML Summary Report with Missing Software diff
@@ -291,6 +293,7 @@ namespace ProfileShift.Core
 
                 string dataRoot = Path.Combine(resolvedSrc, "C_Drive");
                 var selectedUsers = options.SelectedSourceUsers.Count > 0 ? options.SelectedSourceUsers : config.SelectedUsers;
+                var stagedUsers = new List<(string RawSourceUser, string TargetUser)>();
                 int idx = 0;
 
                 foreach (string rawSourceUser in selectedUsers)
@@ -316,6 +319,7 @@ namespace ProfileShift.Core
                     }
 
                     OnLog($"Staging profile data: {rawSourceUser} -> {targetUser}");
+                    stagedUsers.Add((rawSourceUser, targetUser));
 
                     // Copy per-user assets (StartMenu, TaskbarPins, Wallpapers, DesktopIcons, PowerApps without SshVault)
                     CopyOptionalDirectory(Path.Combine(resolvedSrc, "StartMenu", rawSourceUser), Path.Combine(publicStaging, "StartMenu", rawSourceUser));
@@ -351,10 +355,13 @@ namespace ProfileShift.Core
                     }
                 }
 
-                // Set ACLs cleanly using universal SIDs:
-                // - publicStaging root gets Users:(OI)(CI)RX without /T (never strip inheritance on child files!)
-                // - filesStaging gets Users:(OI)(CI)M so each user can move/delete their own StagedFiles subfolder
-                // - every child under publicStaging / StagedFiles resets to inherit cleanly from its parent
+                // Set strict ACLs using universal SIDs:
+                // - publicStaging root gets Users:(OI)(CI)RX so LeastPrivilege logon task can launch ProfileShift.exe
+                //   and read shared top-level metadata (Migration.json/yaml, winget_apps.json, AppAssoc.xml).
+                // - StagedFiles & per-user asset roots strip inheritance and allow ONLY SYSTEM + Administrators (NO Builtin\Users:M or RX!).
+                // - Each staged user's StagedFiles\<targetUser> grants ONLY that target user SID Modify (M) so they can read & delete their own folder.
+                // - Each user's PowerApps/StartMenu/TaskbarPins/Wallpapers & DesktopIcons_*.reg grant ONLY that target user SID Read (RX/R),
+                //   ensuring WinSCP_Sessions.reg & ConsoleHost_history.txt are never world-readable (Users:RX).
                 ProcessRunner.Run("icacls.exe", new[]
                 {
                     publicStaging, "/inheritance:r",
@@ -364,25 +371,84 @@ namespace ProfileShift.Core
                     "/Q"
                 }, TimeSpan.FromSeconds(30));
 
-                ProcessRunner.Run("icacls.exe", new[]
+                foreach (string topFile in new[]
+                {
+                    "ProfileShift.exe", "Migration.json", "Migration.yaml",
+                    "AppAssoc.xml", "winget_apps.json", IntegrityVerifier.ManifestFileName
+                })
+                {
+                    string p = Path.Combine(publicStaging, topFile);
+                    if (File.Exists(p))
+                    {
+                        ProcessRunner.Run("icacls.exe", new[] { p, "/reset", "/Q" }, TimeSpan.FromSeconds(15));
+                    }
+                }
+
+                string[] protectedAssetRoots = new[]
                 {
                     filesStaging,
-                    "/grant", "*S-1-5-32-545:(OI)(CI)M",
-                    "/Q"
-                }, TimeSpan.FromSeconds(30));
+                    Path.Combine(publicStaging, "PowerApps"),
+                    Path.Combine(publicStaging, "StartMenu"),
+                    Path.Combine(publicStaging, "TaskbarPins"),
+                    Path.Combine(publicStaging, "Wallpapers")
+                };
 
-                foreach (var entry in Directory.GetFileSystemEntries(publicStaging))
+                foreach (string dir in protectedAssetRoots)
                 {
-                    if (string.Equals(entry, filesStaging, StringComparison.OrdinalIgnoreCase))
+                    if (Directory.Exists(dir))
                     {
-                        foreach (var stagedChild in Directory.GetFileSystemEntries(filesStaging))
+                        ProcessRunner.Run("icacls.exe", new[]
                         {
-                            ProcessRunner.Run("icacls.exe", new[] { stagedChild, "/reset", "/T", "/C", "/Q" }, TimeSpan.FromSeconds(60));
+                            dir, "/inheritance:r",
+                            "/grant:r", "*S-1-5-18:(OI)(CI)F",
+                            "/grant:r", "*S-1-5-32-544:(OI)(CI)F",
+                            "/Q"
+                        }, TimeSpan.FromSeconds(30));
+                    }
+                }
+
+                foreach (var (rawSourceUser, targetUser) in stagedUsers)
+                {
+                    string? targetSid = RegistryHiveHelper.TryResolveUserSid(targetUser);
+                    if (string.IsNullOrEmpty(targetSid))
+                    {
+                        OnLog($"[Warning] Could not resolve SID for target user '{targetUser}' — staged profile and sensitive PowerApps files (WinSCP_Sessions.reg, ConsoleHost_history.txt) restricted to SYSTEM/Administrators only (avoiding world-readable/writable Builtin\\Users permissions).");
+                    }
+
+                    string safeSrcName = PathSafety.SanitizeFileName(rawSourceUser);
+
+                    string dstUserFiles = PathSafety.EnsureChildPath(filesStaging, targetUser);
+                    if (Directory.Exists(dstUserFiles))
+                    {
+                        SetProtectedDirectoryAcl(dstUserFiles, targetSid, "(OI)(CI)M");
+                        ResetChildrenInheritance(dstUserFiles, TimeSpan.FromSeconds(60));
+                    }
+
+                    foreach (string assetRootName in new[] { "PowerApps", "StartMenu", "TaskbarPins", "Wallpapers" })
+                    {
+                        string assetDir = Path.Combine(publicStaging, assetRootName, safeSrcName);
+                        if (Directory.Exists(assetDir))
+                        {
+                            SetProtectedDirectoryAcl(assetDir, targetSid, "(OI)(CI)RX");
+                            ResetChildrenInheritance(assetDir, TimeSpan.FromSeconds(30));
                         }
                     }
-                    else
+
+                    // Explicitly tighten sensitive PowerApps files (no world-readable Users:RX)
+                    string powerDst = Path.Combine(publicStaging, "PowerApps", safeSrcName);
+                    foreach (string sensitiveFileName in new[] { "WinSCP_Sessions.reg", "ConsoleHost_history.txt" })
                     {
-                        ProcessRunner.Run("icacls.exe", new[] { entry, "/reset", "/T", "/C", "/Q" }, TimeSpan.FromSeconds(30));
+                        string sensitiveFile = Path.Combine(powerDst, sensitiveFileName);
+                        if (File.Exists(sensitiveFile))
+                        {
+                            SetProtectedFileAcl(sensitiveFile, targetSid, "R");
+                        }
+                    }
+
+                    string stagedDesktopReg = Path.Combine(publicStaging, $"DesktopIcons_{safeSrcName}.reg");
+                    if (File.Exists(stagedDesktopReg))
+                    {
+                        SetProtectedFileAcl(stagedDesktopReg, targetSid, "R");
                     }
                 }
 
@@ -411,14 +477,22 @@ namespace ProfileShift.Core
 <Task version=""1.2"" xmlns=""http://schemas.microsoft.com/windows/2004/02/mit/task"">
   <Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers>
   <Principals><Principal id=""Author""><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
-  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT5M</ExecutionTimeLimit></Settings>
+  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowStartOnDemand>true</AllowStartOnDemand><ExecutionTimeLimit>PT5M</ExecutionTimeLimit></Settings>
   <Actions Context=""Author""><Exec><Command>{escapedExe}</Command><Arguments>--cleanup-staging</Arguments></Exec></Actions>
 </Task>";
                 string cleanupXmlPath = Path.Combine(publicStaging, $"_cleanup_{Guid.NewGuid():N}.xml");
                 try
                 {
                     File.WriteAllText(cleanupXmlPath, cleanupXml, System.Text.Encoding.Unicode);
-                    ProcessRunner.Run("schtasks.exe", new[] { "/create", "/tn", CleanupTaskName, "/xml", cleanupXmlPath, "/f" }, TimeSpan.FromSeconds(15));
+                    var cleanupSchRes = ProcessRunner.Run("schtasks.exe", new[] { "/create", "/tn", CleanupTaskName, "/xml", cleanupXmlPath, "/f" }, TimeSpan.FromSeconds(15));
+                    if (cleanupSchRes.ExitCode == 0)
+                    {
+                        GrantBuiltinUsersExecuteOnTask(CleanupTaskName, msg => OnLog(msg));
+                    }
+                    else
+                    {
+                        OnLog($"[Warning] Failed to register cleanup task '{CleanupTaskName}': {cleanupSchRes.StdErr.Trim()}");
+                    }
                 }
                 finally
                 {
@@ -480,6 +554,60 @@ namespace ProfileShift.Core
 
                 if (options?.IncludeDrivers == true && Directory.Exists(Path.Combine(backupDir, "ExportedDrivers")))
                     return true;
+
+                if (config?.Printers != null && config.Printers.Count > 0)
+                    return true;
+            }
+            catch { }
+
+            return false;
+        }
+
+        public static bool HasMachineWideRestoreTasksFromPaths(
+            IEnumerable<string> relativeFilePaths,
+            MigrationConfig? config,
+            RestoreOptions? options = null)
+        {
+            try
+            {
+                foreach (var raw in relativeFilePaths)
+                {
+                    string norm = raw.Replace('\\', '/').TrimStart('/');
+                    if (string.IsNullOrEmpty(norm))
+                        continue;
+
+                    if (norm.StartsWith("C_Drive/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string after = norm.Substring("C_Drive/".Length);
+                        int slash = after.IndexOf('/');
+                        string dirName = slash >= 0 ? after.Substring(0, slash) : after;
+                        if (slash >= 0 &&
+                            !string.Equals(dirName, "Users", StringComparison.OrdinalIgnoreCase) &&
+                            PathSafety.IsSafeSingleSegment(dirName))
+                        {
+                            return true;
+                        }
+                    }
+
+                    if (string.Equals(norm, "WifiProfiles.dat", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(norm, "AppAssoc.xml", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(norm, "PowerApps/_Machine/rasphone_system.pbk", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+
+                    if (norm.StartsWith("WiFi_Profiles/", StringComparison.OrdinalIgnoreCase) &&
+                        norm.EndsWith(".xml", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+
+                    if (options?.IncludeDrivers == true &&
+                        norm.StartsWith("ExportedDrivers/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
 
                 if (config?.Printers != null && config.Printers.Count > 0)
                     return true;
@@ -582,6 +710,31 @@ namespace ProfileShift.Core
             if (remainingUsers)
                 return;
 
+            // Wait briefly for any other ProfileShift.exe running out of publicStaging (e.g. StagingOverlayWindow) to exit
+            try
+            {
+                int selfPid = Environment.ProcessId;
+                string normStaging = Path.GetFullPath(publicStaging).TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+                foreach (var p in System.Diagnostics.Process.GetProcessesByName("ProfileShift"))
+                {
+                    using (p)
+                    {
+                        if (p.Id == selfPid) continue;
+                        try
+                        {
+                            string? modPath = p.MainModule?.FileName;
+                            if (!string.IsNullOrEmpty(modPath) &&
+                                modPath.StartsWith(normStaging, StringComparison.OrdinalIgnoreCase))
+                            {
+                                p.WaitForExit(10000);
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+
             // All staged users finished — remove scheduled tasks and staging footprint completely!
             ProcessRunner.Run("schtasks.exe", new[] { "/delete", "/tn", StagingTaskName, "/f" }, TimeSpan.FromSeconds(10));
             ProcessRunner.Run("schtasks.exe", new[] { "/delete", "/tn", CleanupTaskName, "/f" }, TimeSpan.FromSeconds(10));
@@ -590,12 +743,13 @@ namespace ProfileShift.Core
             {
                 if (Directory.Exists(publicStaging))
                 {
+                    ClearReadOnlyAttributes(publicStaging);
                     Directory.Delete(publicStaging, true);
                 }
             }
             catch
             {
-                // If ProfileShift.exe inside publicStaging is currently running, schedule delayed removal
+                // If ProfileShift.exe inside publicStaging is currently running, retry delayed removal as SYSTEM
                 try
                 {
                     var psi = new System.Diagnostics.ProcessStartInfo
@@ -607,11 +761,130 @@ namespace ProfileShift.Core
                     psi.ArgumentList.Add("-NoProfile");
                     psi.ArgumentList.Add("-NonInteractive");
                     psi.ArgumentList.Add("-Command");
-                    psi.ArgumentList.Add("Start-Sleep -Seconds 3; if (Test-Path $env:PS_STG) { Remove-Item -LiteralPath $env:PS_STG -Recurse -Force -ErrorAction SilentlyContinue }");
+                    psi.ArgumentList.Add("for ($i = 0; $i -lt 10 -and (Test-Path -LiteralPath $env:PS_STG); $i++) { Start-Sleep -Seconds 2; Remove-Item -LiteralPath $env:PS_STG -Recurse -Force -ErrorAction SilentlyContinue }");
                     psi.Environment["PS_STG"] = publicStaging;
                     System.Diagnostics.Process.Start(psi);
                 }
                 catch { }
+            }
+        }
+
+        internal static void ClearReadOnlyAttributes(string directoryPath)
+        {
+            try
+            {
+                foreach (var entry in Directory.EnumerateFileSystemEntries(directoryPath, "*", SearchOption.AllDirectories))
+                {
+                    try
+                    {
+                        var attrs = File.GetAttributes(entry);
+                        if ((attrs & FileAttributes.ReadOnly) != 0)
+                            File.SetAttributes(entry, attrs & ~FileAttributes.ReadOnly);
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+
+        private static void SetProtectedDirectoryAcl(string dirPath, string? targetSid, string targetRights)
+        {
+            var args = new List<string>
+            {
+                dirPath, "/inheritance:r",
+                "/grant:r", "*S-1-5-18:(OI)(CI)F",
+                "/grant:r", "*S-1-5-32-544:(OI)(CI)F"
+            };
+            if (!string.IsNullOrEmpty(targetSid))
+            {
+                args.Add("/grant:r");
+                args.Add($"*{targetSid}:{targetRights}");
+            }
+            args.Add("/Q");
+            ProcessRunner.Run("icacls.exe", args, TimeSpan.FromSeconds(30));
+        }
+
+        private static void SetProtectedFileAcl(string filePath, string? targetSid, string targetRights)
+        {
+            var args = new List<string>
+            {
+                filePath, "/inheritance:r",
+                "/grant:r", "*S-1-5-18:F",
+                "/grant:r", "*S-1-5-32-544:F"
+            };
+            if (!string.IsNullOrEmpty(targetSid))
+            {
+                args.Add("/grant:r");
+                args.Add($"*{targetSid}:{targetRights}");
+            }
+            args.Add("/Q");
+            ProcessRunner.Run("icacls.exe", args, TimeSpan.FromSeconds(15));
+        }
+
+        private static void ResetChildrenInheritance(string parentDir, TimeSpan timeout)
+        {
+            try
+            {
+                foreach (var child in Directory.GetFileSystemEntries(parentDir))
+                {
+                    ProcessRunner.Run("icacls.exe", new[] { child, "/reset", "/T", "/C", "/Q" }, timeout);
+                }
+            }
+            catch { }
+        }
+
+        private static void GrantBuiltinUsersExecuteOnTask(string taskName, Action<string>? log)
+        {
+            object? serviceObj = null;
+            object? folderObj = null;
+            object? taskObj = null;
+            try
+            {
+                Type? schedType = Type.GetTypeFromProgID("Schedule.Service");
+                if (schedType == null) return;
+
+                serviceObj = Activator.CreateInstance(schedType);
+                if (serviceObj == null) return;
+
+                dynamic service = serviceObj;
+                service.Connect();
+                folderObj = service.GetFolder("\\");
+                dynamic folder = folderObj;
+                taskObj = folder.GetTask(taskName);
+                dynamic task = taskObj;
+
+                // 0x4 = DACL_SECURITY_INFORMATION
+                string sddl = task.GetSecurityDescriptor(0x4) as string ?? string.Empty;
+                string updatedSddl;
+                if (string.IsNullOrWhiteSpace(sddl) || !sddl.Contains("D:", StringComparison.Ordinal))
+                {
+                    updatedSddl = "D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;BU)";
+                }
+                else if (sddl.Contains(";;;BU)", StringComparison.OrdinalIgnoreCase) ||
+                         sddl.Contains(";;;S-1-5-32-545)", StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+                else
+                {
+                    int saclIdx = sddl.IndexOf("S:", StringComparison.Ordinal);
+                    updatedSddl = saclIdx >= 0
+                        ? sddl.Insert(saclIdx, "(A;;FRFX;;;BU)")
+                        : sddl + "(A;;FRFX;;;BU)";
+                }
+
+                // FRFX grants Builtin\Users Read + Execute ONLY (no write/modify/delete)
+                task.SetSecurityDescriptor(updatedSddl, 0);
+            }
+            catch (Exception ex)
+            {
+                log?.Invoke($"[Warning] Could not grant Builtin\\Users execute permission on cleanup task '{taskName}': {ex.Message}");
+            }
+            finally
+            {
+                if (taskObj != null && Marshal.IsComObject(taskObj)) Marshal.ReleaseComObject(taskObj);
+                if (folderObj != null && Marshal.IsComObject(folderObj)) Marshal.ReleaseComObject(folderObj);
+                if (serviceObj != null && Marshal.IsComObject(serviceObj)) Marshal.ReleaseComObject(serviceObj);
             }
         }
 

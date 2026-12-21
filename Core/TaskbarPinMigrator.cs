@@ -5,7 +5,9 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
+using System.Windows.Threading;
 using ProfileShift.Models;
 
 namespace ProfileShift.Core
@@ -118,6 +120,110 @@ namespace ProfileShift.Core
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
         private static extern int SHGetNameFromIDList(IntPtr pidl, uint sigdnName, [MarshalAs(UnmanagedType.LPWStr)] out string ppszName);
 
+        [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern IntPtr FindWindowW(string lpClassName, string? lpWindowName);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr SendMessageTimeout(
+            IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam,
+            uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+
+        private const uint WM_NULL = 0x0000;
+        private const uint SMTO_ABORTIFHUNG = 0x0002;
+
+        /// <summary>
+        /// Hosts a single dedicated STA thread running a WPF Dispatcher message loop so
+        /// apartment-threaded Shell COM objects (IPinnedList3, Shell.Application, ShellLink)
+        /// are created, invoked, pumped, and released on the exact same STA apartment.
+        /// </summary>
+        private sealed class StaApartmentWorker : IDisposable
+        {
+            private readonly Dispatcher _dispatcher;
+            private readonly Thread _thread;
+            private bool _disposed;
+
+            public StaApartmentWorker()
+            {
+                Dispatcher? created = null;
+                using var ready = new ManualResetEventSlim(false);
+                _thread = new Thread(() =>
+                {
+                    created = Dispatcher.CurrentDispatcher;
+                    ready.Set();
+                    Dispatcher.Run();
+                })
+                {
+                    IsBackground = true,
+                    Name = "ProfileShift.TaskbarStaWorker"
+                };
+                _thread.SetApartmentState(ApartmentState.STA);
+                _thread.Start();
+                ready.Wait();
+                _dispatcher = created!;
+            }
+
+            public Task<T> InvokeAsync<T>(Func<T> func)
+            {
+                var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _dispatcher.BeginInvoke(new Action(() =>
+                {
+                    try
+                    {
+                        tcs.SetResult(func());
+                    }
+                    catch (Exception ex)
+                    {
+                        tcs.SetException(ex);
+                    }
+                }));
+                return tcs.Task;
+            }
+
+            public Task InvokeAsync(Action action) => InvokeAsync(() => { action(); return true; });
+
+            public void Dispose()
+            {
+                if (_disposed) return;
+                _disposed = true;
+                try
+                {
+                    if (!_dispatcher.HasShutdownStarted)
+                        _dispatcher.BeginInvokeShutdown(DispatcherPriority.Background);
+                    if (Thread.CurrentThread != _thread)
+                        _thread.Join(2000);
+                }
+                catch { }
+            }
+        }
+
+        private static T RunInSta<T>(Func<T> action)
+        {
+            if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
+                return action();
+
+            T? result = default;
+            Exception? captured = null;
+            var thread = new Thread(() =>
+            {
+                try { result = action(); }
+                catch (Exception ex) { captured = ex; }
+            })
+            {
+                IsBackground = true,
+                Name = "ProfileShift.ShellStaCall"
+            };
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.Start();
+            thread.Join();
+
+            if (captured != null)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(captured).Throw();
+
+            return result!;
+        }
+
+        private static void RunInSta(Action action) => RunInSta(() => { action(); return true; });
+
         private static IPinnedList3? CreatePinnedList()
         {
             try
@@ -153,12 +259,15 @@ namespace ProfileShift.Core
                 }
             }
 
-            // If extracting for the active interactive user, enumerate exact left-to-right order via IPinnedList3
-            if (string.Equals(username, Environment.UserName, StringComparison.OrdinalIgnoreCase))
+            // If extracting for the active interactive user, enumerate exact left-to-right order via IPinnedList3 on STA
+            if (RegistryHiveHelper.IsCurrentUser(username, userProfilePath))
             {
-                var pinnedList = CreatePinnedList();
-                if (pinnedList != null)
+                RunInSta(() =>
                 {
+                    var pinnedList = CreatePinnedList();
+                    if (pinnedList == null)
+                        return;
+
                     try
                     {
                         if (pinnedList.EnumObjects(out var enumList) == 0 && enumList != null)
@@ -199,7 +308,7 @@ namespace ProfileShift.Core
                     {
                         Marshal.ReleaseComObject(pinnedList);
                     }
-                }
+                });
             }
 
             // Fallback: enumerate .lnk files directly from User Pinned\TaskBar (offline profiles)
@@ -300,7 +409,8 @@ namespace ProfileShift.Core
             string stagingOrBackupDir,
             Action<string>? log = null,
             Action? activateForegroundWindow = null,
-            Func<Func<Task<bool>>, Task<bool>>? runOnUiThreadAsync = null)
+            Func<Func<Task<bool>>, Task<bool>>? runOnUiThreadAsync = null,
+            Func<IntPtr>? getOwnerWindowHandle = null)
         {
             var result = new TaskbarPinRestoreResult();
             if (desiredPins == null || desiredPins.Count == 0)
@@ -334,90 +444,12 @@ namespace ProfileShift.Core
                 }
             }
 
-            // 1) Unpin default/unwanted taskbar icons that were NOT in the user's backup
-            var pinnedList = CreatePinnedList();
-            if (pinnedList != null)
-            {
-                try
-                {
-                    UnpinUnwantedItems(pinnedList, orderedPins, result, log);
+            // Keep all Shell COM interactions (IPinnedList3, Shell.Application) on a single pumping STA worker thread
+            using var staWorker = new StaApartmentWorker();
 
-                    // 2) Try restoring pins in exact saved order via IPinnedList3 -> WinRT TaskbarManager native toast prompt -> Shell verb
-                    foreach (var pin in orderedPins)
-                    {
-                        string lnkPath = !string.IsNullOrEmpty(pin.ShortcutFileName)
-                            ? Path.Combine(targetTaskbarFolder, pin.ShortcutFileName)
-                            : string.Empty;
-
-                        IntPtr pidl = !string.IsNullOrEmpty(lnkPath) && File.Exists(lnkPath)
-                            ? ILCreateFromPathW(lnkPath)
-                            : IntPtr.Zero;
-
-                        try
-                        {
-                            // Check if already pinned (either via shortcut PIDL or AppUserModelId)
-                            if (IsPinPresent(pinnedList, pidl, pin.AppUserModelId))
-                            {
-                                continue;
-                            }
-
-                            // Attempt direct COM pin first (succeeds on Windows 10 and Win11 <= 23H2)
-                            if (pidl != IntPtr.Zero)
-                            {
-                                pinnedList.Modify(IntPtr.Zero, pidl, PLMC_EXPLORER);
-                                if (IsPinPresent(pinnedList, pidl, pin.AppUserModelId))
-                                {
-                                    result.RestoredDirectCount++;
-                                    log?.Invoke($"  Taskbar pinned directly: {pin.DisplayName}");
-                                    continue;
-                                }
-                            }
-
-                            // Windows 11 24H2+ native consent flow: use WinRT TaskbarManager.RequestPinAppListEntryAsync on UI thread
-                            // so Windows displays its native "Do you want to pin [App] to the taskbar? (Yes / No)" prompt in order!
-                            cachedAppEntries ??= await LoadInstalledAppEntriesAsync().ConfigureAwait(false);
-                            activateForegroundWindow?.Invoke();
-                            bool promptedPinned = await TryRequestWinRtPinAsync(pin, cachedAppEntries, runOnUiThreadAsync, log).ConfigureAwait(false);
-                            if (promptedPinned)
-                            {
-                                result.PromptedCount++;
-                                log?.Invoke($"  Taskbar pinned via Windows prompt (in order #{pin.Order + 1}): {pin.DisplayName}");
-                                await Task.Delay(350).ConfigureAwait(false);
-                                continue;
-                            }
-
-                            // Fallback: try Shell verb for classic Win32 .lnk shortcuts + verify
-                            if (!string.IsNullOrEmpty(lnkPath) && File.Exists(lnkPath))
-                            {
-                                TryShellPinVerb(lnkPath);
-                                await Task.Delay(250).ConfigureAwait(false);
-                                if (IsPinPresent(pinnedList, pidl, pin.AppUserModelId))
-                                {
-                                    result.RestoredDirectCount++;
-                                    log?.Invoke($"  Taskbar pinned via Shell verb: {pin.DisplayName}");
-                                    continue;
-                                }
-                            }
-
-                            result.ManualPinNeededShortcuts.Add(!string.IsNullOrEmpty(lnkPath) ? lnkPath : pin.DisplayName);
-                            log?.Invoke($"[Warning]   Win11 blocked silent pin for '{pin.DisplayName}' — added to Desktop Summary checklist.");
-                        }
-                        finally
-                        {
-                            if (pidl != IntPtr.Zero) ILFree(pidl);
-                        }
-                    }
-                }
-                catch (Exception ex)
-                {
-                    log?.Invoke($"[Warning] Taskbar pin restore error: {ex.Message}");
-                }
-                finally
-                {
-                    Marshal.ReleaseComObject(pinnedList);
-                }
-            }
-            else
+            // Wait for Explorer's Shell_TrayWnd and IPinnedList3 COM server after Explorer restarts / first logon
+            bool ready = await WaitForTaskbarReadyAsync(staWorker, TimeSpan.FromSeconds(15), log).ConfigureAwait(false);
+            if (!ready)
             {
                 foreach (var pin in orderedPins)
                 {
@@ -426,9 +458,179 @@ namespace ProfileShift.Core
                         : pin.DisplayName;
                     result.ManualPinNeededShortcuts.Add(lnkPath);
                 }
+                return result;
+            }
+
+            try
+            {
+                // 1) Unpin default/unwanted taskbar icons that were NOT in the user's backup
+                await staWorker.InvokeAsync(() =>
+                {
+                    var pinnedList = CreatePinnedList();
+                    if (pinnedList == null) return;
+                    try
+                    {
+                        UnpinUnwantedItems(pinnedList, orderedPins, result, log);
+                    }
+                    finally
+                    {
+                        Marshal.ReleaseComObject(pinnedList);
+                    }
+                }).ConfigureAwait(false);
+
+                // 2) Try restoring pins in exact saved order via IPinnedList3 -> WinRT TaskbarManager native toast prompt -> Shell verb
+                foreach (var pin in orderedPins)
+                {
+                    string lnkPath = !string.IsNullOrEmpty(pin.ShortcutFileName)
+                        ? Path.Combine(targetTaskbarFolder, pin.ShortcutFileName)
+                        : string.Empty;
+
+                    // Check if already pinned or attempt direct COM pin on STA worker thread
+                    var directOutcome = await staWorker.InvokeAsync(() =>
+                    {
+                        var pinnedList = CreatePinnedList();
+                        if (pinnedList == null) return (AlreadyPinned: false, DirectPinned: false);
+
+                        IntPtr pidl = !string.IsNullOrEmpty(lnkPath) && File.Exists(lnkPath)
+                            ? ILCreateFromPathW(lnkPath)
+                            : IntPtr.Zero;
+
+                        try
+                        {
+                            if (IsPinPresent(pinnedList, pidl, pin.AppUserModelId))
+                                return (AlreadyPinned: true, DirectPinned: false);
+
+                            if (pidl != IntPtr.Zero)
+                            {
+                                pinnedList.Modify(IntPtr.Zero, pidl, PLMC_EXPLORER);
+                                if (IsPinPresent(pinnedList, pidl, pin.AppUserModelId))
+                                    return (AlreadyPinned: false, DirectPinned: true);
+                            }
+
+                            return (AlreadyPinned: false, DirectPinned: false);
+                        }
+                        finally
+                        {
+                            if (pidl != IntPtr.Zero) ILFree(pidl);
+                            Marshal.ReleaseComObject(pinnedList);
+                        }
+                    }).ConfigureAwait(false);
+
+                    if (directOutcome.AlreadyPinned)
+                        continue;
+
+                    if (directOutcome.DirectPinned)
+                    {
+                        result.RestoredDirectCount++;
+                        log?.Invoke($"  Taskbar pinned directly: {pin.DisplayName}");
+                        continue;
+                    }
+
+                    // Windows 11 24H2+ native consent flow: use WinRT TaskbarManager.RequestPinAppListEntryAsync on UI thread
+                    // anchored to a visible on-screen window handle so Windows displays its native Yes/No prompt in order!
+                    cachedAppEntries ??= await LoadInstalledAppEntriesAsync().ConfigureAwait(false);
+                    activateForegroundWindow?.Invoke();
+                    bool promptedPinned = await TryRequestWinRtPinAsync(pin, cachedAppEntries, runOnUiThreadAsync, getOwnerWindowHandle, log).ConfigureAwait(false);
+                    if (promptedPinned)
+                    {
+                        result.PromptedCount++;
+                        log?.Invoke($"  Taskbar pinned via Windows prompt (in order #{pin.Order + 1}): {pin.DisplayName}");
+                        await Task.Delay(350).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    // Fallback: try Shell verb for classic Win32 .lnk shortcuts on STA worker thread + verify
+                    if (!string.IsNullOrEmpty(lnkPath) && File.Exists(lnkPath))
+                    {
+                        await staWorker.InvokeAsync(() => TryShellPinVerb(lnkPath)).ConfigureAwait(false);
+                        await Task.Delay(250).ConfigureAwait(false);
+
+                        bool verbPinned = await staWorker.InvokeAsync(() =>
+                        {
+                            var pinnedList = CreatePinnedList();
+                            if (pinnedList == null) return false;
+                            IntPtr pidl = ILCreateFromPathW(lnkPath);
+                            try
+                            {
+                                return IsPinPresent(pinnedList, pidl, pin.AppUserModelId);
+                            }
+                            finally
+                            {
+                                if (pidl != IntPtr.Zero) ILFree(pidl);
+                                Marshal.ReleaseComObject(pinnedList);
+                            }
+                        }).ConfigureAwait(false);
+
+                        if (verbPinned)
+                        {
+                            result.RestoredDirectCount++;
+                            log?.Invoke($"  Taskbar pinned via Shell verb: {pin.DisplayName}");
+                            continue;
+                        }
+                    }
+
+                    result.ManualPinNeededShortcuts.Add(!string.IsNullOrEmpty(lnkPath) ? lnkPath : pin.DisplayName);
+                    log?.Invoke($"[Warning]   Win11 blocked silent pin for '{pin.DisplayName}' — added to Desktop Summary checklist.");
+                }
+            }
+            catch (Exception ex)
+            {
+                log?.Invoke($"[Warning] Taskbar pin restore error: {ex.Message}");
             }
 
             return result;
+        }
+
+        private static async Task<bool> WaitForTaskbarReadyAsync(StaApartmentWorker staWorker, TimeSpan timeout, Action<string>? log)
+        {
+            var deadline = DateTime.UtcNow + timeout;
+            bool waited = false;
+
+            while (DateTime.UtcNow < deadline)
+            {
+                IntPtr trayHwnd = FindWindowW("Shell_TrayWnd", null);
+                bool trayResponsive = trayHwnd != IntPtr.Zero &&
+                    SendMessageTimeout(trayHwnd, WM_NULL, IntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG, 1000, out _) != IntPtr.Zero;
+
+                if (trayResponsive)
+                {
+                    bool comReady = await staWorker.InvokeAsync(() =>
+                    {
+                        var pinnedList = CreatePinnedList();
+                        if (pinnedList == null) return false;
+                        try
+                        {
+                            if (pinnedList.EnumObjects(out var enumList) == 0 && enumList != null)
+                            {
+                                Marshal.ReleaseComObject(enumList);
+                                return true;
+                            }
+                            return false;
+                        }
+                        catch
+                        {
+                            return false;
+                        }
+                        finally
+                        {
+                            Marshal.ReleaseComObject(pinnedList);
+                        }
+                    }).ConfigureAwait(false);
+
+                    if (comReady)
+                    {
+                        if (waited)
+                            await Task.Delay(500).ConfigureAwait(false);
+                        return true;
+                    }
+                }
+
+                waited = true;
+                await Task.Delay(250).ConfigureAwait(false);
+            }
+
+            log?.Invoke("[Warning] Taskbar (Shell_TrayWnd / IPinnedList3) was not ready in time — falling back to manual pin checklist.");
+            return false;
         }
 
         private static void UnpinUnwantedItems(
@@ -547,6 +749,7 @@ namespace ProfileShift.Core
             TaskbarPinInfo pin,
             List<Windows.ApplicationModel.Core.AppListEntry> appEntries,
             Func<Func<Task<bool>>, Task<bool>>? runOnUiThreadAsync,
+            Func<IntPtr>? getOwnerWindowHandle,
             Action<string>? log)
         {
             try
@@ -569,6 +772,17 @@ namespace ProfileShift.Core
                     if (!taskbarManager.IsPinningAllowed)
                         return false;
 
+                    if (getOwnerWindowHandle != null)
+                    {
+                        try
+                        {
+                            IntPtr hwnd = getOwnerWindowHandle();
+                            if (hwnd != IntPtr.Zero)
+                                WinRT.Interop.InitializeWithWindow.Initialize(taskbarManager, hwnd);
+                        }
+                        catch { }
+                    }
+
                     bool already = await taskbarManager.IsAppListEntryPinnedAsync(matchingEntry).AsTask();
                     if (already) return true;
 
@@ -589,84 +803,118 @@ namespace ProfileShift.Core
 
         private static void TryShellPinVerb(string lnkPath)
         {
+            object? shellObj = null;
+            object? folderObj = null;
+            object? itemObj = null;
             try
             {
                 Type? shellType = Type.GetTypeFromProgID("Shell.Application");
                 if (shellType == null) return;
-                dynamic? shell = Activator.CreateInstance(shellType);
-                if (shell == null) return;
+                shellObj = Activator.CreateInstance(shellType);
+                if (shellObj == null) return;
 
                 string? dir = Path.GetDirectoryName(lnkPath);
                 string file = Path.GetFileName(lnkPath);
                 if (string.IsNullOrEmpty(dir)) return;
 
-                dynamic? folder = shell.NameSpace(dir);
-                dynamic? item = folder?.ParseName(file);
-                item?.InvokeVerb("taskbarpin");
+                dynamic shell = shellObj;
+                folderObj = shell.NameSpace(dir);
+                if (folderObj == null) return;
+
+                dynamic folder = folderObj;
+                itemObj = folder.ParseName(file);
+                if (itemObj == null) return;
+
+                dynamic item = itemObj;
+                item.InvokeVerb("taskbarpin");
             }
             catch { }
+            finally
+            {
+                if (itemObj != null && Marshal.IsComObject(itemObj)) Marshal.ReleaseComObject(itemObj);
+                if (folderObj != null && Marshal.IsComObject(folderObj)) Marshal.ReleaseComObject(folderObj);
+                if (shellObj != null && Marshal.IsComObject(shellObj)) Marshal.ReleaseComObject(shellObj);
+            }
         }
 
         private static (string Target, string Args) ReadShortcutInfo(string lnkPath)
         {
-            try
+            return RunInSta(() =>
             {
-                var link = (IShellLinkW)new ShellLink();
-                ((IPersistFile)link).Load(lnkPath, 0);
-                var target = new StringBuilder(1024);
-                var args = new StringBuilder(1024);
-                link.GetPath(target, target.Capacity, IntPtr.Zero, 0);
-                link.GetArguments(args, args.Capacity);
-                Marshal.ReleaseComObject(link);
-                return (target.ToString(), args.ToString());
-            }
-            catch
-            {
-                return (string.Empty, string.Empty);
-            }
+                object? linkObj = null;
+                try
+                {
+                    var link = (IShellLinkW)new ShellLink();
+                    linkObj = link;
+                    ((IPersistFile)link).Load(lnkPath, 0);
+                    var target = new StringBuilder(1024);
+                    var args = new StringBuilder(1024);
+                    link.GetPath(target, target.Capacity, IntPtr.Zero, 0);
+                    link.GetArguments(args, args.Capacity);
+                    return (target.ToString(), args.ToString());
+                }
+                catch
+                {
+                    return (string.Empty, string.Empty);
+                }
+                finally
+                {
+                    if (linkObj != null && Marshal.IsComObject(linkObj))
+                        Marshal.ReleaseComObject(linkObj);
+                }
+            });
         }
 
         private static void RemapShortcutUserPath(string lnkPath, string oldUserSegment, string newUserSegment)
         {
-            try
+            RunInSta(() =>
             {
-                var link = (IShellLinkW)new ShellLink();
-                var persist = (IPersistFile)link;
-                persist.Load(lnkPath, 2 /* STGM_READWRITE */);
-
-                var target = new StringBuilder(1024);
-                var workDir = new StringBuilder(1024);
-                var iconPath = new StringBuilder(1024);
-                link.GetPath(target, target.Capacity, IntPtr.Zero, 0);
-                link.GetWorkingDirectory(workDir, workDir.Capacity);
-                link.GetIconLocation(iconPath, iconPath.Capacity, out int iconIdx);
-
-                bool modified = false;
-                string t = target.ToString();
-                if (t.Contains(oldUserSegment, StringComparison.OrdinalIgnoreCase))
+                object? linkObj = null;
+                try
                 {
-                    link.SetPath(t.Replace(oldUserSegment, newUserSegment, StringComparison.OrdinalIgnoreCase));
-                    modified = true;
-                }
+                    var link = (IShellLinkW)new ShellLink();
+                    linkObj = link;
+                    var persist = (IPersistFile)link;
+                    persist.Load(lnkPath, 2 /* STGM_READWRITE */);
 
-                string w = workDir.ToString();
-                if (w.Contains(oldUserSegment, StringComparison.OrdinalIgnoreCase))
+                    var target = new StringBuilder(1024);
+                    var workDir = new StringBuilder(1024);
+                    var iconPath = new StringBuilder(1024);
+                    link.GetPath(target, target.Capacity, IntPtr.Zero, 0);
+                    link.GetWorkingDirectory(workDir, workDir.Capacity);
+                    link.GetIconLocation(iconPath, iconPath.Capacity, out int iconIdx);
+
+                    bool modified = false;
+                    string t = target.ToString();
+                    if (t.Contains(oldUserSegment, StringComparison.OrdinalIgnoreCase))
+                    {
+                        link.SetPath(t.Replace(oldUserSegment, newUserSegment, StringComparison.OrdinalIgnoreCase));
+                        modified = true;
+                    }
+
+                    string w = workDir.ToString();
+                    if (w.Contains(oldUserSegment, StringComparison.OrdinalIgnoreCase))
+                    {
+                        link.SetWorkingDirectory(w.Replace(oldUserSegment, newUserSegment, StringComparison.OrdinalIgnoreCase));
+                        modified = true;
+                    }
+
+                    string ic = iconPath.ToString();
+                    if (ic.Contains(oldUserSegment, StringComparison.OrdinalIgnoreCase))
+                    {
+                        link.SetIconLocation(ic.Replace(oldUserSegment, newUserSegment, StringComparison.OrdinalIgnoreCase), iconIdx);
+                        modified = true;
+                    }
+
+                    if (modified) persist.Save(lnkPath, true);
+                }
+                catch { }
+                finally
                 {
-                    link.SetWorkingDirectory(w.Replace(oldUserSegment, newUserSegment, StringComparison.OrdinalIgnoreCase));
-                    modified = true;
+                    if (linkObj != null && Marshal.IsComObject(linkObj))
+                        Marshal.ReleaseComObject(linkObj);
                 }
-
-                string ic = iconPath.ToString();
-                if (ic.Contains(oldUserSegment, StringComparison.OrdinalIgnoreCase))
-                {
-                    link.SetIconLocation(ic.Replace(oldUserSegment, newUserSegment, StringComparison.OrdinalIgnoreCase), iconIdx);
-                    modified = true;
-                }
-
-                if (modified) persist.Save(lnkPath, true);
-                Marshal.ReleaseComObject(link);
-            }
-            catch { }
+            });
         }
     }
 }

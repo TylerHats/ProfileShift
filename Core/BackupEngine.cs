@@ -225,48 +225,62 @@ namespace ProfileShift.Core
             string currentUser = Environment.UserName;
             if (options.ExportCredentialManager && !options.DryRun)
             {
-                OnLog("Exporting Windows Credential Manager & Vault entries...");
-                OnProgress("Exporting Credential Manager & Vault...", 2, 0, 0);
-                int credCount = CredentialManagerExporter.ExportCredentials(backupDir, options.CredentialPassphrase, msg => OnLog(msg));
-                runResult.CredentialsExportedCount = credCount;
+                if (string.IsNullOrEmpty(options.CredentialPassphrase))
+                {
+                    OnLog("[Error] Credential Manager export skipped — no vault passphrase provided.");
+                }
+                else
+                {
+                    OnLog("Exporting Windows Credential Manager & Vault entries...");
+                    OnProgress("Exporting Credential Manager & Vault...", 2, 0, 0);
+                    int credCount = CredentialManagerExporter.ExportCredentials(backupDir, options.CredentialPassphrase, msg => OnLog(msg));
+                    runResult.CredentialsExportedCount = credCount;
 
-                if (config.TryGetUserSelection(currentUser, out var curSel) && curSel != null)
-                    curSel.CredentialManagerExported = credCount > 0;
+                    if (config.TryGetUserSelection(currentUser, out var curSel) && curSel != null)
+                        curSel.CredentialManagerExported = credCount > 0;
+                }
             }
 
             // --- Browser Password Export (BEFORE Robocopy so assisted CSVs are shredded before Downloads copy!) ---
             if (options.ExportBrowserPasswords && !options.DryRun)
             {
-                string currentUserProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-
-                if (options.BrowserPasswordMode == "native")
+                if (string.IsNullOrEmpty(options.CredentialPassphrase))
                 {
-                    OnLog("Exporting browser passwords (native mode)...");
-                    OnProgress("Exporting browser passwords...", 4, 0, 0);
-                    var pwRes = BrowserPasswordExporter.ExportPasswordsNativeDetailed(
-                        currentUserProfile, backupDir, options.CredentialPassphrase, msg => OnLog(msg));
-
-                    runResult.BrowserPasswordsExportedCount = pwRes.ExportedCount;
-                    runResult.V20BlockedBrowsers = pwRes.V20BlockedBrowsers;
-
-                    if (config.TryGetUserSelection(currentUser, out var curSel) && curSel != null)
-                    {
-                        curSel.BrowserPasswordsExported = pwRes.ExportedCount > 0;
-                        curSel.BrowserPasswordExportMode = "native";
-                    }
+                    OnLog("[Error] Browser password export skipped — no vault passphrase provided.");
                 }
-                else if (options.BrowserPasswordMode == "browser-assisted")
+                else
                 {
-                    OnLog("Collecting & encrypting browser-assisted password CSVs...");
-                    OnProgress("Collecting browser password CSVs...", 4, 0, 0);
-                    int pwCount = BrowserPasswordExporter.CollectAssistedExportCSVs(
-                        backupDir, options.CredentialPassphrase, msg => OnLog(msg), assistedExportStartedUtc);
+                    string currentUserProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
 
-                    runResult.BrowserPasswordsExportedCount = pwCount;
-                    if (config.TryGetUserSelection(currentUser, out var curSel) && curSel != null)
+                    if (options.BrowserPasswordMode == "native")
                     {
-                        curSel.BrowserPasswordsExported = pwCount > 0;
-                        curSel.BrowserPasswordExportMode = "browser-assisted";
+                        OnLog("Exporting browser passwords (native mode)...");
+                        OnProgress("Exporting browser passwords...", 4, 0, 0);
+                        var pwRes = BrowserPasswordExporter.ExportPasswordsNativeDetailed(
+                            currentUserProfile, backupDir, options.CredentialPassphrase, msg => OnLog(msg));
+
+                        runResult.BrowserPasswordsExportedCount = pwRes.ExportedCount;
+                        runResult.V20BlockedBrowsers = pwRes.V20BlockedBrowsers;
+
+                        if (config.TryGetUserSelection(currentUser, out var curSel) && curSel != null)
+                        {
+                            curSel.BrowserPasswordsExported = pwRes.ExportedCount > 0;
+                            curSel.BrowserPasswordExportMode = "native";
+                        }
+                    }
+                    else if (options.BrowserPasswordMode == "browser-assisted")
+                    {
+                        OnLog("Collecting & encrypting browser-assisted password CSVs...");
+                        OnProgress("Collecting browser password CSVs...", 4, 0, 0);
+                        int pwCount = BrowserPasswordExporter.CollectAssistedExportCSVs(
+                            backupDir, options.CredentialPassphrase, msg => OnLog(msg), assistedExportStartedUtc);
+
+                        runResult.BrowserPasswordsExportedCount = pwCount;
+                        if (config.TryGetUserSelection(currentUser, out var curSel) && curSel != null)
+                        {
+                            curSel.BrowserPasswordsExported = pwCount > 0;
+                            curSel.BrowserPasswordExportMode = "browser-assisted";
+                        }
                     }
                 }
             }

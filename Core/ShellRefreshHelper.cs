@@ -19,6 +19,17 @@ namespace ProfileShift.Core
             IntPtr hWnd, uint Msg, IntPtr wParam, string lParam,
             uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
 
+        [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+        private static extern IntPtr SendMessageTimeout(
+            IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam,
+            uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+
+        [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern IntPtr FindWindowW(string lpClassName, string? lpWindowName);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
         private const int SHCNE_ASSOCCHANGED = 0x08000000;
         private const uint SHCNF_FLUSH = 0x1000;
 
@@ -27,6 +38,7 @@ namespace ProfileShift.Core
         private const int SPIF_SENDCHANGE = 0x02;
 
         private static readonly IntPtr HWND_BROADCAST = new IntPtr(0xffff);
+        private const uint WM_NULL = 0x0000;
         private const uint WM_SETTINGCHANGE = 0x001A;
         private const uint SMTO_ABORTIFHUNG = 0x0002;
 
@@ -103,8 +115,42 @@ namespace ProfileShift.Core
                         UseShellExecute = true
                     });
                 }
+
+                // Wait until the new Explorer taskbar (Shell_TrayWnd) is created & responsive
+                var deadline = DateTime.UtcNow.AddSeconds(10);
+                bool trayReady = false;
+                while (DateTime.UtcNow < deadline)
+                {
+                    IntPtr trayHwnd = FindWindowW("Shell_TrayWnd", null);
+                    if (trayHwnd != IntPtr.Zero &&
+                        GetWindowThreadProcessId(trayHwnd, out uint trayPid) != 0 &&
+                        IsProcessInSession(trayPid, currentSessionId) &&
+                        SendMessageTimeout(trayHwnd, WM_NULL, IntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG, 1000, out _) != IntPtr.Zero)
+                    {
+                        trayReady = true;
+                        break;
+                    }
+                    Thread.Sleep(200);
+                }
+
+                if (trayReady)
+                {
+                    Thread.Sleep(500);
+                }
             }
             catch { }
+        }
+        private static bool IsProcessInSession(uint pid, int sessionId)
+        {
+            try
+            {
+                using var proc = Process.GetProcessById((int)pid);
+                return !proc.HasExited && proc.SessionId == sessionId;
+            }
+            catch
+            {
+                return false;
+            }
         }
     }
 }

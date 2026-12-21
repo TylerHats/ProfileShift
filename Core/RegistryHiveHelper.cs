@@ -22,13 +22,13 @@ namespace ProfileShift.Core
             if (string.IsNullOrWhiteSpace(username))
                 return false;
 
-            if (string.Equals(username, Environment.UserName, StringComparison.OrdinalIgnoreCase))
+            if (IsCurrentUser(username, userProfilePath))
             {
                 action(Registry.CurrentUser);
                 return true;
             }
 
-            string? sid = TryResolveUserSid(username);
+            string? sid = TryResolveUserSid(username, userProfilePath);
             if (!string.IsNullOrEmpty(sid))
             {
                 using RegistryKey? loadedUserKey = Registry.Users.OpenSubKey(sid, writable: false);
@@ -98,13 +98,13 @@ namespace ProfileShift.Core
 
         public static bool ExportSubKeyToRegFile(string username, string userProfilePath, string relativeSubKey, string outputRegPath, Action<string>? log = null)
         {
-            if (string.Equals(username, Environment.UserName, StringComparison.OrdinalIgnoreCase))
+            if (IsCurrentUser(username, userProfilePath))
             {
                 var res = ProcessRunner.Run("reg.exe", new[] { "export", $@"HKEY_CURRENT_USER\{relativeSubKey}", outputRegPath, "/y" }, TimeSpan.FromSeconds(15));
                 return res.ExitCode == 0;
             }
 
-            string? sid = TryResolveUserSid(username);
+            string? sid = TryResolveUserSid(username, userProfilePath);
             if (!string.IsNullOrEmpty(sid))
             {
                 using var loaded = Registry.Users.OpenSubKey(sid, false);
@@ -167,17 +167,163 @@ namespace ProfileShift.Core
             File.WriteAllText(regFilePath, content, new UnicodeEncoding(bigEndian: false, byteOrderMark: true));
         }
 
-        private static string? TryResolveUserSid(string username)
+        public static bool IsCurrentUser(string username, string? userProfilePath = null)
         {
+            if (string.Equals(username, Environment.UserName, StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (!string.IsNullOrWhiteSpace(userProfilePath))
+            {
+                string currentProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                if (!string.IsNullOrWhiteSpace(currentProfile) &&
+                    string.Equals(NormalizePath(userProfilePath), NormalizePath(currentProfile), StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        public static string? TryResolveUserSid(string username, string? userProfilePath = null)
+        {
+            if (string.IsNullOrWhiteSpace(username) && string.IsNullOrWhiteSpace(userProfilePath))
+                return null;
+
+            string trimmedUser = (username ?? string.Empty).Trim();
+            string? normalizedProfile = !string.IsNullOrWhiteSpace(userProfilePath) ? NormalizePath(userProfilePath) : null;
+
+            // 1. Authoritative HKLM ProfileList lookup (supports local, AD domain, MSA, and S-1-12-1-* Entra ID accounts)
             try
             {
-                var account = new NTAccount(username);
-                var sid = (SecurityIdentifier)account.Translate(typeof(SecurityIdentifier));
-                return sid.Value;
+                using RegistryKey? profileList = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList");
+                if (profileList != null)
+                {
+                    string? folderNameMatch = null;
+                    string? translatedNameMatch = null;
+
+                    foreach (string sid in profileList.GetSubKeyNames())
+                    {
+                        if (!sid.StartsWith("S-1-5-21-", StringComparison.OrdinalIgnoreCase) &&
+                            !sid.StartsWith("S-1-12-1-", StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        if (!IsValidSid(sid))
+                            continue;
+
+                        using RegistryKey? sub = profileList.OpenSubKey(sid);
+                        string? rawPath = sub?.GetValue("ProfileImagePath")?.ToString();
+                        if (!string.IsNullOrWhiteSpace(rawPath))
+                        {
+                            string expanded = NormalizePath(Environment.ExpandEnvironmentVariables(rawPath));
+                            if (normalizedProfile != null &&
+                                string.Equals(expanded, normalizedProfile, StringComparison.OrdinalIgnoreCase))
+                            {
+                                return sid;
+                            }
+
+                            if (!string.IsNullOrEmpty(trimmedUser))
+                            {
+                                string folderName = Path.GetFileName(expanded);
+                                if (folderNameMatch == null &&
+                                    string.Equals(folderName, trimmedUser, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    folderNameMatch = sid;
+                                }
+                            }
+                        }
+
+                        if (translatedNameMatch == null && !string.IsNullOrEmpty(trimmedUser))
+                        {
+                            try
+                            {
+                                var ntAccount = new SecurityIdentifier(sid).Translate(typeof(NTAccount));
+                                string accountValue = ntAccount.Value ?? string.Empty;
+                                int slashIdx = accountValue.IndexOf('\\');
+                                string leaf = slashIdx >= 0 ? accountValue.Substring(slashIdx + 1) : accountValue;
+
+                                if (string.Equals(accountValue, trimmedUser, StringComparison.OrdinalIgnoreCase) ||
+                                    string.Equals(leaf, trimmedUser, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    translatedNameMatch = sid;
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+
+                    if (folderNameMatch != null) return folderNameMatch;
+                    if (translatedNameMatch != null) return translatedNameMatch;
+                }
+            }
+            catch { }
+
+            // 2. NTAccount fallback candidates (for accounts not yet in ProfileList)
+            if (string.IsNullOrEmpty(trimmedUser))
+                return null;
+
+            var candidates = new List<string> { trimmedUser };
+            bool hasDomainSlash = trimmedUser.Contains('\\');
+            bool hasAtSign = trimmedUser.Contains('@');
+
+            if (!hasDomainSlash && !hasAtSign)
+            {
+                candidates.Add($@"{Environment.MachineName}\{trimmedUser}");
+                candidates.Add($@"AzureAD\{trimmedUser}");
+                if (!string.IsNullOrWhiteSpace(Environment.UserDomainName) &&
+                    !string.Equals(Environment.UserDomainName, Environment.MachineName, StringComparison.OrdinalIgnoreCase))
+                {
+                    candidates.Add($@"{Environment.UserDomainName}\{trimmedUser}");
+                }
+            }
+            else if (hasAtSign && !hasDomainSlash)
+            {
+                candidates.Add($@"MicrosoftAccount\{trimmedUser}");
+                candidates.Add($@"AzureAD\{trimmedUser}");
+            }
+
+            foreach (var candidate in candidates)
+            {
+                try
+                {
+                    var account = new NTAccount(candidate);
+                    var sid = (SecurityIdentifier)account.Translate(typeof(SecurityIdentifier));
+                    if (IsValidSid(sid.Value))
+                        return sid.Value;
+                }
+                catch { }
+            }
+
+            return null;
+        }
+
+        private static bool IsValidSid(string? sid)
+        {
+            if (string.IsNullOrWhiteSpace(sid) || !sid.StartsWith("S-1-", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            try
+            {
+                _ = new SecurityIdentifier(sid);
+                return true;
             }
             catch
             {
-                return null;
+                return false;
+            }
+        }
+
+        private static string NormalizePath(string path)
+        {
+            try
+            {
+                return Path.GetFullPath(path).TrimEnd('\\', '/');
+            }
+            catch
+            {
+                return path.TrimEnd('\\', '/');
             }
         }
     }

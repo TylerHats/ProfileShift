@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Interop;
 using ProfileShift.Core;
 using ProfileShift.Models;
 
@@ -120,11 +122,15 @@ namespace ProfileShift.UI
             try
             {
                 if (Directory.Exists(stagedUserDir))
+                {
+                    RestoreEngine.ClearReadOnlyAttributes(stagedUserDir);
                     Directory.Delete(stagedUserDir, true);
+                }
             }
             catch { }
 
-            // Check if any other users remain in StagedFiles
+            // Check if any other users remain in StagedFiles (may throw UnauthorizedAccessException for LeastPrivilege;
+            // SYSTEM's CleanupStagingIfEmpty performs the authoritative check before removing anything).
             string filesStaging = Path.Combine(publicStaging, "StagedFiles");
             bool otherUsersRemaining = false;
             try
@@ -137,13 +143,22 @@ namespace ProfileShift.UI
             UpdateStatus("Refreshing desktop and shell...");
             await Task.Delay(500);
 
-            // Shrink overlay out of the way before refreshing Explorer so desktop & native Win11 taskbar prompts are visible
+            // Transition fullscreen overlay into a compact, visible, on-screen foreground status banner
+            // so the desktop/taskbar are unobstructed AND WinRT TaskbarManager prompts remain anchored on-screen.
+            var workArea = SystemParameters.WorkArea;
             WindowState = WindowState.Normal;
-            Width = 1;
-            Height = 1;
-            Left = -10000;
-            Top = -10000;
-            ShowInTaskbar = false;
+            Topmost = false;
+            ShowInTaskbar = true;
+            Width = 480;
+            Height = 150;
+            Left = workArea.Left + Math.Max(0, (workArea.Width - 480) / 2);
+            Top = workArea.Top + 36;
+            TitleLabel.FontSize = 18;
+            TitleLabel.Margin = new Thickness(0, 0, 0, 6);
+            StatusLabel.FontSize = 13;
+            StatusLabel.Margin = new Thickness(0, 0, 0, 12);
+            OverlayProgressBar.Width = 380;
+            UpdateStatus("Restoring taskbar pins — confirm any Windows prompts if shown...");
 
             ShellRefreshHelper.RefreshShell(restoredWallpaperPath);
 
@@ -157,7 +172,8 @@ namespace ProfileShift.UI
                     publicStaging,
                     msg => warnings.AddIfWarning(msg),
                     () => Dispatcher.Invoke(() => { try { Activate(); } catch { } }),
-                    fn => Dispatcher.InvokeAsync(fn).Task.Unwrap()).ConfigureAwait(true);
+                    fn => Dispatcher.InvokeAsync(fn).Task.Unwrap(),
+                    () => Dispatcher.Invoke(() => new WindowInteropHelper(this).EnsureHandle())).ConfigureAwait(true);
             }
 
             // Generate Desktop HTML Summary Report with Missing Software & Taskbar status
@@ -172,28 +188,75 @@ namespace ProfileShift.UI
             };
             ReportGenerator.SaveReportToDesktop(config, sourceUser, reportCtx);
 
-            // If this was the LAST staged user, trigger self-destruct cleanup so zero files or tasks remain
+            // Trigger SYSTEM-owned cleanup task (CleanupStagingIfEmpty checks StagedFiles authoritatively as SYSTEM).
             if (!otherUsersRemaining)
             {
-                ProcessRunner.Run("schtasks.exe", new[] { "/run", "/tn", RestoreEngine.CleanupTaskName }, TimeSpan.FromSeconds(5));
-                try
+                bool cleanupTriggered = TriggerCleanupTask();
+
+                // Only fall back to direct --cleanup-staging when already elevated (unprivileged invocations hit Access Denied & lock ProfileShift.exe)
+                if (!cleanupTriggered && ElevatedHelper.IsAlreadyElevated())
                 {
-                    string stagedExe = Path.Combine(publicStaging, "ProfileShift.exe");
-                    if (File.Exists(stagedExe))
+                    try
                     {
-                        var psi = new System.Diagnostics.ProcessStartInfo
+                        string stagedExe = Path.Combine(publicStaging, "ProfileShift.exe");
+                        if (File.Exists(stagedExe))
                         {
-                            FileName = stagedExe,
-                            CreateNoWindow = true,
-                            UseShellExecute = false
-                        };
-                        psi.ArgumentList.Add("--cleanup-staging");
-                        psi.ArgumentList.Add("--wait-pid");
-                        psi.ArgumentList.Add(Environment.ProcessId.ToString());
-                        System.Diagnostics.Process.Start(psi);
+                            var psi = new System.Diagnostics.ProcessStartInfo
+                            {
+                                FileName = stagedExe,
+                                CreateNoWindow = true,
+                                UseShellExecute = false
+                            };
+                            psi.ArgumentList.Add("--cleanup-staging");
+                            psi.ArgumentList.Add("--wait-pid");
+                            psi.ArgumentList.Add(Environment.ProcessId.ToString());
+                            System.Diagnostics.Process.Start(psi);
+                        }
                     }
+                    catch { }
                 }
-                catch { }
+            }
+        }
+
+        private static bool TriggerCleanupTask()
+        {
+            var cleanupRun = ProcessRunner.Run(
+                "schtasks.exe",
+                new[] { "/run", "/tn", RestoreEngine.CleanupTaskName },
+                TimeSpan.FromSeconds(5));
+            if (cleanupRun.ExitCode == 0)
+                return true;
+
+            // Fallback via Schedule.Service COM API
+            object? serviceObj = null;
+            object? folderObj = null;
+            object? taskObj = null;
+            try
+            {
+                Type? schedType = Type.GetTypeFromProgID("Schedule.Service");
+                if (schedType == null) return false;
+
+                serviceObj = Activator.CreateInstance(schedType);
+                if (serviceObj == null) return false;
+
+                dynamic service = serviceObj;
+                service.Connect();
+                folderObj = service.GetFolder("\\");
+                dynamic folder = folderObj;
+                taskObj = folder.GetTask(RestoreEngine.CleanupTaskName);
+                dynamic task = taskObj;
+                task.Run(null);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                if (taskObj != null && Marshal.IsComObject(taskObj)) Marshal.ReleaseComObject(taskObj);
+                if (folderObj != null && Marshal.IsComObject(folderObj)) Marshal.ReleaseComObject(folderObj);
+                if (serviceObj != null && Marshal.IsComObject(serviceObj)) Marshal.ReleaseComObject(serviceObj);
             }
         }
 

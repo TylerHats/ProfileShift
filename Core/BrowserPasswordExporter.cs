@@ -66,6 +66,12 @@ namespace ProfileShift.Core
             Action<string>? log = null)
         {
             var exportResult = new BrowserPasswordExportResult();
+            if (string.IsNullOrEmpty(passphrase))
+            {
+                log?.Invoke("[Error] Browser Passwords: Passphrase is required to encrypt exported passwords.");
+                return exportResult;
+            }
+
             var allPasswords = new List<BrowserPasswordEntry>();
 
             foreach (var browser in ChromiumBrowsers)
@@ -446,6 +452,12 @@ namespace ProfileShift.Core
             Action<string>? log = null,
             DateTime? sessionStartTimeUtc = null)
         {
+            if (string.IsNullOrEmpty(passphrase))
+            {
+                log?.Invoke("[Error] Browser Passwords: Passphrase is required to encrypt exported passwords.");
+                return 0;
+            }
+
             string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             string[] searchDirs = new[]
             {
@@ -497,12 +509,14 @@ namespace ProfileShift.Core
             }
 
             var allEntries = new List<BrowserPasswordEntry>();
+            var parsedCsvPaths = new List<string>();
             foreach (var csvPath in collected)
             {
                 try
                 {
                     string content = File.ReadAllText(csvPath, Encoding.UTF8);
                     var records = ParseCsvRecords(content);
+                    int entriesBefore = allEntries.Count;
 
                     // Header: name,url,username,password,note
                     for (int i = 1; i < records.Count; i++)
@@ -521,8 +535,15 @@ namespace ProfileShift.Core
                         }
                     }
 
-                    PortableEncryption.SecureDeleteFile(csvPath);
-                    log?.Invoke($"  Collected and shredded: {Path.GetFileName(csvPath)}");
+                    if (allEntries.Count > entriesBefore)
+                    {
+                        parsedCsvPaths.Add(csvPath);
+                        log?.Invoke($"  Parsed {allEntries.Count - entriesBefore} password(s) from: {Path.GetFileName(csvPath)}");
+                    }
+                    else
+                    {
+                        log?.Invoke($"[Warning]   No password entries found in CSV (leaving file untouched): {Path.GetFileName(csvPath)}");
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -538,12 +559,24 @@ namespace ProfileShift.Core
                 {
                     PortableEncryption.EncryptToFile(jsonBytes, passphrase, Path.Combine(backupDir, "BrowserPasswords.dat"));
                 }
+                catch (Exception ex)
+                {
+                    log?.Invoke($"[Error] Browser Passwords: Failed to write encrypted vault — source CSVs were NOT deleted: {ex.Message}");
+                    return 0;
+                }
                 finally
                 {
                     CryptographicOperations.ZeroMemory(jsonBytes);
                 }
 
-                log?.Invoke($"Browser Passwords: Collected & encrypted {allEntries.Count} passwords from {collected.Count} CSV file(s).");
+                // Shred source CSVs ONLY after the encrypted vault has been written successfully
+                foreach (var csvPath in parsedCsvPaths)
+                {
+                    PortableEncryption.SecureDeleteFile(csvPath);
+                    log?.Invoke($"  Shredded source CSV: {Path.GetFileName(csvPath)}");
+                }
+
+                log?.Invoke($"Browser Passwords: Collected & encrypted {allEntries.Count} passwords from {parsedCsvPaths.Count} CSV file(s).");
             }
 
             return allEntries.Count;
@@ -689,16 +722,52 @@ namespace ProfileShift.Core
         private static string? FindBrowserExecutable(string exeName)
         {
             string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+
+            if (exeName.Equals("Arc.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                string[] arcCandidates = new[]
+                {
+                    Path.Combine(localApp, "Microsoft", "WindowsApps", "Arc.exe"),
+                    Path.Combine(localApp, "Microsoft", "WindowsApps", "TheBrowserCompany.Arc_ttt1ap7aakyb4", "Arc.exe"),
+                    Path.Combine(localApp, "Programs", "Arc", "Arc.exe"),
+                    Path.Combine(localApp, "Arc", "Application", "Arc.exe"),
+                };
+
+                foreach (var candidate in arcCandidates)
+                {
+                    if (File.Exists(candidate))
+                        return candidate;
+                }
+
+                string winAppsDir = Path.Combine(programFiles, "WindowsApps");
+                if (Directory.Exists(winAppsDir))
+                {
+                    try
+                    {
+                        foreach (var pkgDir in Directory.GetDirectories(winAppsDir, "TheBrowserCompany.Arc_*"))
+                        {
+                            string candidate = Path.Combine(pkgDir, "Arc.exe");
+                            if (File.Exists(candidate))
+                                return candidate;
+                        }
+                    }
+                    catch { }
+                }
+
+                return null;
+            }
+
             string[] searchPaths = new[]
             {
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Google", "Chrome", "Application"),
+                Path.Combine(programFiles, "Google", "Chrome", "Application"),
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Google", "Chrome", "Application"),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Microsoft", "Edge", "Application"),
+                Path.Combine(programFiles, "Microsoft", "Edge", "Application"),
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Microsoft", "Edge", "Application"),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "BraveSoftware", "Brave-Browser", "Application"),
+                Path.Combine(programFiles, "BraveSoftware", "Brave-Browser", "Application"),
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "BraveSoftware", "Brave-Browser", "Application"),
                 Path.Combine(localApp, "Vivaldi", "Application"),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Opera"),
+                Path.Combine(programFiles, "Opera"),
                 Path.Combine(localApp, "Programs", "Opera"),
                 Path.Combine(localApp, "Programs", "Opera GX"),
             };

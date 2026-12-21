@@ -70,7 +70,7 @@ namespace ProfileShift.Core
                             {
                                 Username = folderName,
                                 ProfilePath = profilePath,
-                                IsSelected = string.Equals(folderName, Environment.UserName, StringComparison.OrdinalIgnoreCase)
+                                IsSelected = RegistryHiveHelper.IsCurrentUser(folderName, profilePath)
                             });
                         }
                     }
@@ -95,7 +95,7 @@ namespace ProfileShift.Core
                             {
                                 Username = folderName,
                                 ProfilePath = dir,
-                                IsSelected = string.Equals(folderName, Environment.UserName, StringComparison.OrdinalIgnoreCase)
+                                IsSelected = RegistryHiveHelper.IsCurrentUser(folderName, dir)
                             });
                         }
                     }

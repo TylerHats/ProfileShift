@@ -63,6 +63,12 @@ namespace ProfileShift.Core
 
         public static int ExportCredentials(string backupDir, string passphrase, Action<string>? log = null)
         {
+            if (string.IsNullOrEmpty(passphrase))
+            {
+                log?.Invoke("[Error] Credential Manager: Passphrase is required to encrypt exported credentials.");
+                return 0;
+            }
+
             string exportPath = Path.Combine(backupDir, "CredentialManager.dat");
             var credentials = new List<ExportedCredential>();
 
