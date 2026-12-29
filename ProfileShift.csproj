@@ -20,10 +20,11 @@
     <AssemblyTitle>Hat's ProfileShift</AssemblyTitle>
     <Title>Hat's ProfileShift</Title>
     <Product>Hat's ProfileShift</Product>
-    <Company>TylerHats</Company>
-    <Authors>TylerHats</Authors>
+    <Company>Tyler Hatfield</Company>
+    <Authors>Tyler Hatfield</Authors>
     <Description>Portable Windows User Profile Migration Utility</Description>
-    <Copyright>Copyright © 2026 TylerHats</Copyright>
+    <Copyright>Copyright © 2026 Tyler Hatfield</Copyright>
+    <PackageLicenseExpression>GPL-3.0-or-later</PackageLicenseExpression>
     <NeutralLanguage>en-US</NeutralLanguage>
     <RepositoryUrl>https://github.com/TylerHats/ProfileShift</RepositoryUrl>
     <Version>1.5.1</Version>
