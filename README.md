@@ -222,7 +222,9 @@ Published binary path: `bin/Release/net8.0-windows10.0.19041.0/win-x64/publish/P
 
 ## 📄 License
 
-Licensed under the [GNU General Public License v3.0 (GPL-3.0)](LICENSE).
+Copyright (C) 2026 Tyler Hatfield.
+
+Licensed under the [GNU General Public License v3.0 or later (`GPL-3.0-or-later`)](LICENSE). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for bundled library licenses.
 
 ---
 
